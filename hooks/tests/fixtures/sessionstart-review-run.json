@@ -1,0 +1,7 @@
+{
+  "session_id": "dry-test-session",
+  "transcript_path": "/tmp/dry-test.jsonl",
+  "cwd": "C:\\wp\\wp-codex-sop\\.code-review-runs\\v1.0.0-20260916-1131-pr45",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

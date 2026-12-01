@@ -1,0 +1,12 @@
+{
+  "session_id": "dry-test-session",
+  "transcript_path": "/tmp/dry-test.jsonl",
+  "cwd": "/c/wp/wp-codex-init",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "GH_TOKEN=ghp_dummy gh api repos/wolfpackdata/wp-codex-init-public/issues/51/comments -f body=test",
+    "description": "implicit POST: gh switches method as soon as -f is present"
+  }
+}

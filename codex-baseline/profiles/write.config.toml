@@ -1,0 +1,12 @@
+# Codex profile: WRITE  -- usage: codex -p write "..."
+#
+# The only profile that can modify files: copywriting, drafting docs, and
+# scaffolding. Scoped to the workspace, so it still cannot wander outside the
+# repo it was launched in.
+#
+# Deliberately NOT the default. Making write access an explicit choice means an
+# absent-minded `codex` invocation cannot edit anything -- the safe posture is
+# the one you get by forgetting.
+
+model_reasoning_effort = "medium"
+sandbox_mode           = "workspace-write"

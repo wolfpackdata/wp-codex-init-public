@@ -1,0 +1,20 @@
+# Secrets — never commit Codex or MCP credentials
+auth.json
+*.token
+*.secret
+.env
+.env.*
+
+# Local machine artifacts
+*.local.toml
+*.local.json
+scratch/
+.code-review-runs/
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.shared.json

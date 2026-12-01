@@ -1,0 +1,12 @@
+{
+  "session_id": "dry-test-session",
+  "transcript_path": "/tmp/dry-test.jsonl",
+  "cwd": "/c/wp/wp-codex-init",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "mcp__notion__notion-create-comment",
+  "tool_input": {
+    "page_id": "3cac70e5c7b4819ba679fdabcce0d997",
+    "markdown": "**2026-09-03 7:00 PM PT** - note."
+  }
+}

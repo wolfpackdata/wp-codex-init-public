@@ -1,0 +1,12 @@
+{
+  "session_id": "dry-test-session",
+  "transcript_path": "/tmp/dry-test.jsonl",
+  "cwd": "/c/wp/wp-codex-init",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "gh pr review 51 -R wolfpackdata/wp-codex-init-public --approve --body \"looks good\"",
+    "description": "approve the PR"
+  }
+}

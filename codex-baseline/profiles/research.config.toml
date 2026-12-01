@@ -1,0 +1,13 @@
+# Codex profile: RESEARCH  -- usage: codex -p research "..."
+#
+# Investigation, not production. Read-only because research that quietly edits the thing
+# it was researching is not research -- and unlike `review`, research produces no run
+# folder and needs no write at all, so the blunt instrument is the right one here.
+#
+# Medium effort because research is usually breadth-first -- reading many
+# sources and reporting -- rather than the deep single-thread reasoning a
+# review needs. Raise it per-invocation with `-c model_reasoning_effort=high`
+# when a question turns out to be genuinely hard.
+
+model_reasoning_effort = "medium"
+sandbox_mode           = "read-only"

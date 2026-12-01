@@ -1,0 +1,43 @@
+{
+  "_comment": "Claude Code adapter for the Wolfpack model-neutral hooks — WINDOWS (AKASHA, MENTAT). Merge the `hooks` key into ~/.claude/settings.json; do not replace the file. `bash` is NOT on the Windows PATH (measured on AKASHA 2026-09-03: Get-Command bash -> not found), so the interpreter is named absolutely. Adjust the repo path if the clone is not at c:/wp/wp-codex-init.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/wp/wp-codex-init/hooks/session-preflight.sh\" --role implementer",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/wp/wp-codex-init/hooks/guard-branch.sh\"",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/wp/wp-codex-init/hooks/gate-github-identity.sh\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__notion__",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"C:/Program Files/Git/bin/bash.exe\" \"C:/wp/wp-codex-init/hooks/gate-notion-identity.sh\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

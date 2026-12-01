@@ -1,0 +1,115 @@
+# Codex profile: REVIEW  -- usage: codex exec -p review -C "<run folder>" "..."
+#
+# Codex's most valuable role is being the model that did NOT write the code. This
+# profile makes that independence STRUCTURAL rather than merely instructed -- but
+# the mechanism is QUARANTINE, not read-only.
+#
+# The reviewer has to write: the AI-review design (wp-github-sop topic 10) has it
+# produce findings.json, claude-summary.md and manifest.md in a run folder, and
+# reach GitHub with `gh`. A read-only sandbox cannot do either, so the honest
+# posture is not "the reviewer cannot write" -- it is:
+#
+#     the reviewer's run folder is the only place it can write,
+#     and the code under review is readable and unwritable.
+#
+# That comes from pairing this profile with `-C "<run folder>"` at the call site:
+# under workspace-write the writable root is the working directory, so pointing the
+# working directory at .code-review-runs/<run-id>/ makes the run folder the whole
+# writable world and leaves the repository above it read-only. Verified 2026-08-30
+# against codex 0.150: a write to ../../README.md and a `git commit` in the repo
+# above both fail with a permission error, and the reviewed tree stays clean.
+#
+# approval_policy = "never" is load-bearing, not a convenience. A review runs
+# non-interactively with stdin closed, so there is no one to answer a prompt: an
+# approval request would hang the run forever. "never" turns a blocked write into
+# an immediate refusal, which is the behaviour the quarantine depends on -- the
+# boundary must FAIL, not ask. Note that `codex exec` has no -a/--ask-for-approval
+# flag (it is interactive-only), so this key is the only way to carry the setting
+# into a scripted review.
+#
+# network_access = true because workspace-write disables network by default, and a
+# reviewer that cannot reach api.github.com cannot read the PR it was asked to
+# review.
+#
+# A review is low-volume and high-consequence, so this profile buys depth with
+# reasoning effort rather than with the frontier model. gpt-6-astra is overkill
+# here; the base config keeps Astra for interactive work, while Terra at high
+# effort gives the reviewer the deliberate scrutiny this role rewards.
+
+model                  = "gpt-5.6-terra"
+model_reasoning_effort = "high"
+sandbox_mode           = "workspace-write"
+approval_policy        = "never"
+
+[sandbox_workspace_write]
+network_access = true
+
+# --- gh inside the envelope -------------------------------------------------------
+#
+# A reviewer that cannot reach GitHub cannot read the PR it was asked to review or post
+# what it found. Two separate things stopped it, and both are fixed here.
+#
+# 1. `gh` WRITES its config directory at startup. Under the quarantine the only writable
+#    location is the run folder, so gh died before it ever made a request. Giving it one
+#    named directory -- not the reviewed tree -- is what `writable_roots` below does.
+#
+# 2. The token on this box lives in the WINDOWS CREDENTIAL MANAGER, which the sandbox
+#    cannot reach, and %APPDATA%\GitHub CLI\hosts.yml carries no token to fall back on.
+#    Fixing (1) alone bought an authenticated-LOOKING gh that returned HTTP 401 -- the
+#    network path was never the problem. The reviewer therefore gets its own GH_CONFIG_DIR
+#    holding a FILE-BASED token in hosts.yml, which a sandboxed process can actually read.
+#
+# The separate config dir is not just a keyring workaround. It is where the AI Reviewer's
+# GitHub identity lives, distinct from the human's, which is what makes the role split in
+# wp-github-sop docs/sop/09-roles-and-permissions.md true rather than merely asserted.
+#
+# THIS DOES NOT WIDEN THE QUARANTINE. writable_roots adds one directory outside the
+# reviewed repository; the repository above the run folder stays readable and unwritable.
+# That is verified, not assumed: Verify-CodexSetup.ps1 -Envelope re-runs the control write
+# to ../../README.md and requires it to still be refused.
+#
+# The path is written by Install-CodexProfiles.ps1, which substitutes __GH_REVIEWER_DIR__
+# for the resolved directory. TOML has no environment-variable expansion, so a literal
+# "~/.codex/gh-reviewer" here would be a path named "~", silently writable and never the
+# directory anyone meant. Never hand-edit the installed copy in $CODEX_HOME.
+
+writable_roots = ['__GH_REVIEWER_DIR__']
+
+[shell_environment_policy]
+# GH_TOKEN and GITHUB_TOKEN outrank EVERYTHING below: gh reads them before it looks at
+# any config directory, so either one present in the launching shell silently replaces
+# the reviewer's identity with whoever that token belongs to -- with GH_CONFIG_DIR still
+# set, hosts.yml still correct, and every check downstream still reporting a healthy,
+# authenticated reviewer. It is the identity separation failing in the one way that
+# leaves no trace.
+#
+# Not theoretical, and not covered by Codex's defaults: measured 2026-08-30 on codex
+# 0.150 by launching a review with both set to sentinel values and echoing them from
+# inside the sandbox -- both arrived intact. Dropping them here is what makes the
+# reviewer's identity come from its config directory rather than from whatever shell
+# happened to start the run.
+exclude = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+
+[shell_environment_policy.set]
+GH_CONFIG_DIR = '__GH_REVIEWER_DIR__'
+
+# gh's update checker writes state OUTSIDE the config dir; in a sandbox that is a failed
+# write on every run, for a notice nobody reads. The pager and the prompts are the same
+# class of problem: a review runs with stdin closed, so anything that waits for a human
+# hangs the run instead of failing it -- the exact behaviour approval_policy = "never"
+# exists to prevent, arriving through gh rather than through Codex.
+GH_NO_UPDATE_NOTIFIER = "1"
+GH_PROMPT_DISABLED = "1"
+GH_PAGER = ""
+
+# --- private-repo stays unloaded ---------------------------------------------------------
+#
+# The base config starts private-repo for interactive work. It carries the implementer's
+# server-held Notion grant, bound to Main, and the reviewer must never be able to reach
+# it (private-repo docs/spec/02-identity.md, layer 1). Profiles layer OVER the base, so without
+# this table the base stanza would still start private-repo here -- inside the run folder, as
+# `--role implementer`. private-repo's own cwd check refuses that today, but a refusal from
+# inside the server is the fallback; not loading it at all is the designed guard.
+
+[mcp_servers.private-repo]
+enabled = false
