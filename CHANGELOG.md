@@ -5,7 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-07
+
+Round report: [`docs/reports/v1.1.0-report.md`](docs/reports/v1.1.0-report.md) — the deep record for this round (issues, PRs, verification, follow-ups).
+
+A minor release. Its highest-impact change is a new feature, the public-facing copy (#92). It also makes Notion writes work in auto mode (#96) and gets the Codex toolchain running inside the elevated Windows sandbox (#80).
+
+### Added
+- **A public-facing copy of this repo** (#92). A generator publishes a filtered, redacted, history-free snapshot to `wolfpackdata/wp-codex-init-public`. A workflow re-runs it on every push to `develop`, and a runbook covers it.
+
+### Changed
+- **The PR template mirrors the `Delivers:` / `Refs` lines** from wp-github-sop#198 (#88). It no longer says `fixed-on-develop` comes from the `Refs` lines.
+
 ### Fixed
+- **Python, `uv` and `pwsh` run inside the elevated Codex sandbox, and the envelope check notices when they don't** (#80). docs/01 installs the toolchain machine-scope, with the measured corrections for `uv`'s per-user ACL, Python's per-user to all-users switch, and `pwsh`'s `$PSHOME` PATH prepend. `Verify-CodexSetup.ps1 -Envelope` gains a toolchain probe, and troubleshooting has entries keyed on the real error strings.
 - **Notion writes work in auto mode: a `PostToolUse` hook records the identity preflight** (#96). The Notion gate's precondition used to be an agent-run command, piping the agent's own `fetch self` output into `record-notion-identity.sh`, and auto mode's safety classifier blocked it, so every Notion write in the session was refused. The new `hooks/record-notion-identity-hook.sh` (matcher `^mcp__notion__notion-fetch$`, wired in both Claude adapters) records the identity from the real root-level `tool_response` of a fetch of `self` only. It never blocks the fetch, fails open on recording while the gate still fails closed on writing, and returns `additionalContext` naming a non-Main identity and its recovery. The recorder and the hook share one containment check (`wp_notion_payload_is_main`, `wp_notion_record` in `lib/wp-hook-lib.sh`). On Claude hosts the session preflight and the gate's denial now say "fetch `self`; the hook records it", with the manual pipe named only as the fallback. Codex (`WP_HOOK_HOST=codex`) keeps the manual recorder.
 - **A `self` payload carrying Main's id without Main's email no longer opens the gate.** The check rejected it, but the not-Main fallback recorded the first UUID it found, Main's own id, which is exactly the value the gate opens on. Found while writing the #96 forgery test. Affected the manual recorder too.
 - **The hooks read host-supplied fields at the event's root only** (#96 review, PR97-001). `session_id`, `tool_name` and `cwd` used to be read at any depth, so a copy nested in the agent-controlled `tool_input`, placed before the root key, was the one used. A Notion write from an unverified session could borrow a verified session's record, or pass itself off as a read. `wp_hook_session_id`, `wp_hook_tool_name` and `wp_hook_cwd` now use a root-only reader (`wp_json_top_str`). `command`, which lives inside `tool_input`, keeps the any-depth lookup.
