@@ -5,9 +5,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 
 ## [Unreleased]
 
-### Changed
-- **The `review` profile no longer loads the `private-repo` MCP server** (#84): `[mcp_servers.private-repo] enabled = false` keeps the implementer's Notion grant out of reach of the AI Reviewer, and `Install-CodexProfiles.ps1` now accepts an `[mcp_servers.<name>]` table whose only allowed key is `enabled`.
-
 ## [1.0.1] — 2026-09-16
 
 Round report: [`docs/reports/v1.0.1-report.md`](docs/reports/v1.0.1-report.md) — the deep record for this round (issues, PRs, verification, follow-ups).

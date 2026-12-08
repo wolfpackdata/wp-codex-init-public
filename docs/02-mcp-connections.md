@@ -28,16 +28,6 @@ schema fetches.
 Install with [`scripts/Install-CodexMcp.ps1`](../scripts/Install-CodexMcp.ps1). It backs up
 `config.toml` first, adds the server, and then — see below — immediately revokes.
 
-### The `review` profile switches `private-repo` off
-
-A base `config.toml` that also runs the `private-repo` server starts it for every session, the
-reviewer's included, because profiles layer over the base config. `private-repo` carries the
-implementer's Notion grant, bound to Main, so
-[`review.config.toml`](../codex-baseline/profiles/review.config.toml) sets
-`[mcp_servers.private-repo] enabled = false` (private-repo `docs/spec/02-identity.md`, layer 1).
-`codex -p review mcp list --json` reports it `enabled: false`; the base listing still reports
-it enabled. The profile validator allows an `[mcp_servers.<name>]` table with `enabled` only (#84).
-
 ## Why there is deliberately no GitHub MCP server
 
 This is a decision, not an omission. Reasons, in order of weight:

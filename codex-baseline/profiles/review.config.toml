@@ -101,15 +101,3 @@ GH_CONFIG_DIR = '__GH_REVIEWER_DIR__'
 GH_NO_UPDATE_NOTIFIER = "1"
 GH_PROMPT_DISABLED = "1"
 GH_PAGER = ""
-
-# --- private-repo stays unloaded ---------------------------------------------------------
-#
-# The base config starts private-repo for interactive work. It carries the implementer's
-# server-held Notion grant, bound to Main, and the reviewer must never be able to reach
-# it (private-repo docs/spec/02-identity.md, layer 1). Profiles layer OVER the base, so without
-# this table the base stanza would still start private-repo here -- inside the run folder, as
-# `--role implementer`. private-repo's own cwd check refuses that today, but a refusal from
-# inside the server is the fallback; not loading it at all is the designed guard.
-
-[mcp_servers.private-repo]
-enabled = false

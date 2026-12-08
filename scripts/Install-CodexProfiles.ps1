@@ -101,28 +101,6 @@ $AllowedTables = @{
     'shell_environment_policy.set' = $null
 }
 
-# [mcp_servers.<name>] is how a profile switches a base-config MCP server OFF: Codex
-# merges the partial table over the base stanza, so `enabled = false` is all it takes
-# (the review profile uses it to keep private-repo unloaded). The server name is open-ended,
-# so this is matched by prefix rather than listed in $AllowedTables -- but `enabled` is
-# the ONLY key allowed, so a profile cannot quietly re-point a server's command, args
-# or env. Deeper tables such as [mcp_servers.<name>.env] stay unknown.
-$McpServerTablePattern = '^mcp_servers\.[A-Za-z0-9_-]+$'
-$McpServerTableKeys    = @{ 'enabled' = @('true', 'false') }
-
-function Test-AllowedTable {
-    param([Parameter(Mandatory = $true)] [string] $Name)
-    $AllowedTables.ContainsKey($Name) -or ($Name -match $McpServerTablePattern)
-}
-
-function Get-AllowedTableKeys {
-    # Same contract as an $AllowedTables value: a key hashtable, or $null for "any key".
-    param([Parameter(Mandatory = $true)] [string] $Name)
-    if ($AllowedTables.ContainsKey($Name)) { return $AllowedTables[$Name] }
-    if ($Name -match $McpServerTablePattern) { return $McpServerTableKeys }
-    return $null
-}
-
 $ErrorActionPreference = 'Stop'
 
 $codex     = & (Join-Path $PSScriptRoot 'Resolve-CodexCli.ps1') -Quiet
@@ -271,10 +249,9 @@ foreach ($p in $profiles) {
 
         # A [table] header switches the namespace that every following key is validated
         # in, until the next header or end of file -- which is how TOML scopes keys.
-        # '-' is legal in a bare TOML key, and MCP server names use it (private-repo).
-        if ($trimmed -match '^\[([A-Za-z0-9_.-]+)\]$') {
+        if ($trimmed -match '^\[([A-Za-z0-9_.]+)\]$') {
             $table = $Matches[1]
-            if (-not (Test-AllowedTable -Name $table)) {
+            if (-not $AllowedTables.ContainsKey($table)) {
                 $problems += "unknown table '[$table]'"
             }
             continue
@@ -291,8 +268,8 @@ foreach ($p in $profiles) {
 
         if ($table -eq '') {
             $allowed = $AllowedKeys
-        } elseif (Test-AllowedTable -Name $table) {
-            $allowed = Get-AllowedTableKeys -Name $table
+        } elseif ($AllowedTables.ContainsKey($table)) {
+            $allowed = $AllowedTables[$table]
         } else {
             # The unknown table is already reported; don't bury it under one further
             # complaint per key it contains.
