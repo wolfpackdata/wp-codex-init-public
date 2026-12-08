@@ -80,15 +80,92 @@ wp_json_first() {
   return 1
 }
 
-wp_hook_tool_name()  { wp_json_first tool_name toolName tool 2>/dev/null; }
-wp_hook_session_id() { wp_json_first session_id sessionId 2>/dev/null; }
+# wp_json_top KEY — print the RAW value (object, array, string with its quotes, or scalar) of
+# KEY as a key of the ROOT object only. Unlike wp_json_str, a key nested anywhere deeper is
+# never matched, so a field the agent controls (inside tool_input) cannot stand in for one the
+# host supplies (tool_response, session_id). Returns 1 when the root has no such key.
+wp_json_top() {
+  printf '%s' "${WP_HOOK_INPUT-}" | awk -v key="$1" '
+    { buf = buf $0 "\n" }
+    END {
+      n = length(buf); i = 1; depth = 0
+      while (i <= n) {
+        c = substr(buf, i, 1)
+        if (c == "\"") {
+          i++; s = ""
+          while (i <= n) {
+            ch = substr(buf, i, 1)
+            if (ch == "\\") { s = s substr(buf, i, 2); i += 2; continue }
+            if (ch == "\"") { i++; break }
+            s = s ch; i++
+          }
+          if (depth != 1 || s != key) continue
+          j = i
+          while (j <= n && substr(buf, j, 1) ~ /[ \t\r\n]/) j++
+          if (substr(buf, j, 1) != ":") continue
+          j++
+          while (j <= n && substr(buf, j, 1) ~ /[ \t\r\n]/) j++
+          vs = j; k = j; d = 0
+          while (k <= n) {
+            ch = substr(buf, k, 1)
+            if (ch == "\"") {
+              k++
+              while (k <= n) {
+                c2 = substr(buf, k, 1)
+                if (c2 == "\\") { k += 2; continue }
+                k++
+                if (c2 == "\"") break
+              }
+              if (d == 0) break
+              continue
+            }
+            if (ch == "{" || ch == "[") d++
+            else if (ch == "}" || ch == "]") { if (d == 0) break; d--; if (d == 0) { k++; break } }
+            else if (ch == "," && d == 0) break
+            k++
+          }
+          v = substr(buf, vs, k - vs)
+          sub(/[ \t\r\n]+$/, "", v)
+          printf "%s", v
+          exit 0
+        }
+        if (c == "{" || c == "[") depth++
+        else if (c == "}" || c == "]") depth--
+        i++
+      }
+      exit 1
+    }'
+}
+
+# wp_json_top_str KEY [KEY...] — the first candidate KEY present as a STRING at the root, with
+# its quotes removed and \" \\ \/ unescaped. Returns 1 when none is.
+wp_json_top_str() {
+  local k v
+  for k in "$@"; do
+    v="$(wp_json_top "$k" 2>/dev/null)" || continue
+    case "$v" in \"*\") ;; *) continue ;; esac
+    v="${v#\"}"; v="${v%\"}"
+    v="$(printf '%s' "$v" | sed -e 's/\\"/"/g' -e 's|\\/|/|g' -e 's/\\\\/\\/g')"
+    [ -n "$v" ] && { printf '%s' "$v"; return 0; }
+  done
+  return 1
+}
+
+# Fields the HOST supplies are read at the root only (#97 review, PR97-001). With the any-depth
+# scanner, a `session_id` or `tool_name` nested inside the agent-controlled tool_input — placed
+# before the root key — was the one the gate read: a write from an unverified session could
+# borrow a verified session's record, or pass itself off as a read. Both hosts put these at the
+# root (Codex spells them as Claude Code does). `command` is the exception: it lives INSIDE
+# tool_input by design, so it keeps the any-depth lookup.
+wp_hook_tool_name()  { wp_json_top_str tool_name toolName tool; }
+wp_hook_session_id() { wp_json_top_str session_id sessionId; }
 wp_hook_command()    { wp_json_first command 2>/dev/null; }
 
 # The host reports cwd with the platform's separator; every consumer here wants forward
-# slashes (MSYS bash cannot reliably cd into a backslash path).
+# slashes (MSYS bash cannot reliably cd into a backslash path). Root-only, like the fields above.
 wp_hook_cwd() {
   local d
-  d="$(wp_json_first cwd workingDirectory working_dir 2>/dev/null)" || return 1
+  d="$(wp_json_top_str cwd workingDirectory working_dir)" || return 1
   printf '%s' "$d" | sed 's|\\|/|g'
 }
 
@@ -138,6 +215,69 @@ wp_hook_notion_recovery() {
     codex)  printf '%s' "$codex" ;;
     *)      printf '%s (Claude Code) or %s (Codex)' "$claude" "$codex" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------- Notion identity
+#
+# One containment check, shared by the manual recorder (record-notion-identity.sh, the Codex
+# and recovery path) and the PostToolUse hook (record-notion-identity-hook.sh, the Claude path),
+# so the two cannot drift (#96).
+
+wp_notion_main_id()    { printf '%s' "${WP_HOOK_NOTION_MAIN_ID:-39cd872b-594c-817a-8412-00023f0d7dc8}"; }
+wp_notion_main_email() { printf '%s' "${WP_HOOK_NOTION_MAIN_EMAIL:-main@wolfstrategyllc.com}"; }
+
+# wp_notion_payload_is_main PAYLOAD — 0 when PAYLOAD contains Main's user id AND Main's email
+# (the email case-insensitively), 1 otherwise. Either one alone is not Main.
+#
+# Containment tested with `case`, not `grep -q`: on MSYS a `grep -q` that stops reading mid-pipe
+# aborts the writer, and this check answered "not Main" for a payload that plainly was
+# (measured on AKASHA, 2026-09-03). A pure-bash test cannot fail that way.
+wp_notion_payload_is_main() {
+  local payload="$1" id email
+  id="$(wp_notion_main_id)"
+  email="$(wp_lower "$(wp_notion_main_email)")"
+  [ -n "$payload" ] || return 1
+  case "$payload" in *"$id"*) ;; *) return 1 ;; esac
+  case "$(wp_lower "$payload")" in *"$email"*) return 0 ;; esac
+  return 1
+}
+
+# wp_notion_other_identity PAYLOAD — name whoever a non-Main payload is bound to: the first
+# email, else the first UUID, else `unrecognised-self-payload`. So a refusal is actionable
+# rather than mysterious. `awk` rather than `| head -1`, for the MSYS reason above.
+#
+# Never prints Main's own id. The gate opens on exactly that value, so a payload carrying Main's
+# id without Main's email used to be recorded as Main's id by this fallback — and the gate
+# opened on a payload the check had just rejected (found while writing the #96 forgery test).
+wp_notion_other_identity() {
+  local other main_id
+  main_id="$(wp_lower "$(wp_notion_main_id)")"
+  other="$(printf '%s' "$1" | grep -Eio '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | awk 'NR==1{print}')"
+  if [ -z "$other" ]; then
+    other="$(printf '%s' "$1" | grep -Eio '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+      | awk -v m="$main_id" 'tolower($0) != m { print; exit }')"
+  fi
+  case "$(wp_lower "$other")" in "$main_id") other="" ;; esac
+  printf '%s' "${other:-unrecognised-self-payload}"
+}
+
+# wp_notion_record SESSION PAYLOAD — write the session's identity state file in the one format
+# the gate reads: Main's id when the payload is Main's, otherwise the other identity. Prints the
+# value recorded. Returns 0 (Main), 3 (not Main, recorded anyway), or 1 (nothing written: an
+# empty or path-like session id, or a state directory that cannot be written).
+wp_notion_record() {
+  local session="$1" payload="$2" dir value rc
+  case "$session" in ""|.|..|*/*|*\\*) return 1 ;; esac
+  if wp_notion_payload_is_main "$payload"; then
+    value="$(wp_notion_main_id)"; rc=0
+  else
+    value="$(wp_notion_other_identity "$payload")"; rc=3
+  fi
+  dir="$(wp_state_dir)/notion-identity"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  { printf '%s\n' "$value" > "$dir/$session"; } 2>/dev/null || return 1
+  printf '%s' "$value"
+  return "$rc"
 }
 
 # ---------------------------------------------------------------------------- GitHub role

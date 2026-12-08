@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 
 ## [Unreleased]
 
+### Fixed
+- **Notion writes work in auto mode: a `PostToolUse` hook records the identity preflight** (#96). The Notion gate's precondition used to be an agent-run command, piping the agent's own `fetch self` output into `record-notion-identity.sh`, and auto mode's safety classifier blocked it, so every Notion write in the session was refused. The new `hooks/record-notion-identity-hook.sh` (matcher `^mcp__notion__notion-fetch$`, wired in both Claude adapters) records the identity from the real root-level `tool_response` of a fetch of `self` only. It never blocks the fetch, fails open on recording while the gate still fails closed on writing, and returns `additionalContext` naming a non-Main identity and its recovery. The recorder and the hook share one containment check (`wp_notion_payload_is_main`, `wp_notion_record` in `lib/wp-hook-lib.sh`). On Claude hosts the session preflight and the gate's denial now say "fetch `self`; the hook records it", with the manual pipe named only as the fallback. Codex (`WP_HOOK_HOST=codex`) keeps the manual recorder.
+- **A `self` payload carrying Main's id without Main's email no longer opens the gate.** The check rejected it, but the not-Main fallback recorded the first UUID it found, Main's own id, which is exactly the value the gate opens on. Found while writing the #96 forgery test. Affected the manual recorder too.
+- **The hooks read host-supplied fields at the event's root only** (#96 review, PR97-001). `session_id`, `tool_name` and `cwd` used to be read at any depth, so a copy nested in the agent-controlled `tool_input`, placed before the root key, was the one used. A Notion write from an unverified session could borrow a verified session's record, or pass itself off as a read. `wp_hook_session_id`, `wp_hook_tool_name` and `wp_hook_cwd` now use a root-only reader (`wp_json_top_str`). `command`, which lives inside `tool_input`, keeps the any-depth lookup.
+
 ## [1.0.1] — 2026-09-16
 
 Round report: [`docs/reports/v1.0.1-report.md`](docs/reports/v1.0.1-report.md) — the deep record for this round (issues, PRs, verification, follow-ups).

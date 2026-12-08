@@ -15,7 +15,9 @@
 #   It CANNOT call Notion itself. The connector's OAuth token is age-encrypted and unreadable
 #   from outside the host, so there is no independent oracle available to a shell script.
 #   It CAN refuse to let the session write until the preflight has actually been run and its
-#   raw `self` output recorded (record-notion-identity.sh). That makes the preflight a
+#   raw `self` output recorded: on Claude Code by the PostToolUse hook
+#   record-notion-identity-hook.sh, from the real tool response (#96); on Codex and in manual
+#   recovery by record-notion-identity.sh. That makes the preflight a
 #   PRECONDITION instead of a habit: a forgotten check now blocks, and the recorder rejects a
 #   `self` output that is not Main's.
 #   It is therefore a FORCING FUNCTION, not a proof of provenance: a session determined to
@@ -39,7 +41,7 @@ WP_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/wp-hook-lib.sh
 . "$WP_HOOK_DIR/lib/wp-hook-lib.sh"
 
-MAIN_ID="${WP_HOOK_NOTION_MAIN_ID:-39cd872b-594c-817a-8412-00023f0d7dc8}"
+MAIN_ID="$(wp_notion_main_id)"
 
 wp_hook_read_input
 
@@ -64,14 +66,28 @@ case "$tool" in
 esac
 
 session="$(wp_hook_session_id || true)"
+
+# How the session records its identity, per host (#96). On Claude Code a PostToolUse hook
+# (record-notion-identity-hook.sh) records the `self` fetch from the real tool response, so the
+# instruction is only "fetch self" and the manual pipe is named as the fallback. Codex has no
+# MCP PostToolUse and keeps the manual recorder as its primary path.
+case "$(wp_hook_host)" in
+  claude)
+    how="Run \`fetch\` on the id \`self\`; the hook records it (fallback only if this refusal repeats: pipe that output to hooks/record-notion-identity.sh --session ${session:-<session_id>})"
+    rerecord="then fetch \`self\` again; the hook re-records it" ;;
+  *)
+    how="Run \`fetch\` on the id \`self\`, then pipe that output to hooks/record-notion-identity.sh --session ${session:-<session_id>}"
+    rerecord="then re-record" ;;
+esac
+
 if [ -z "$session" ]; then
-  wp_deny "Notion write refused: the event carries no session id, so this hook cannot tell whether the identity preflight ran. Verify with \`fetch self\` and record it (hooks/record-notion-identity.sh)."
+  wp_deny "Notion write refused: the event carries no session id, so this hook cannot tell whether the identity preflight ran. $how."
 fi
 
 state_file="$(wp_state_dir)/notion-identity/$session"
 
 if [ ! -f "$state_file" ]; then
-  wp_deny "Notion write refused ($tool): this session has not verified its Notion identity. Run \`fetch\` on the id \`self\`, then pipe that output to hooks/record-notion-identity.sh --session $session (Wolfpack Notion SOP rule A6)."
+  wp_deny "Notion write refused ($tool): this session has not verified its Notion identity. $how (Wolfpack Notion SOP rule A6)."
 fi
 
 recorded="$(head -n 1 "$state_file" 2>/dev/null || true)"
@@ -79,7 +95,7 @@ if [ "$recorded" != "$MAIN_ID" ]; then
   # The recovery names the HOST's CLI. Telling a Codex session to re-authorise the Claude CLI
   # leaves Codex bound to the wrong identity, so the next write is refused again and the
   # message meant to unblock the user cannot (#68).
-  wp_deny "Notion write refused ($tool): this session is bound to Notion user '$recorded', not Main ($MAIN_ID). $(wp_hook_notion_recovery), then re-record."
+  wp_deny "Notion write refused ($tool): this session is bound to Notion user '$recorded', not Main ($MAIN_ID). $(wp_hook_notion_recovery), $rerecord."
 fi
 
 wp_allow

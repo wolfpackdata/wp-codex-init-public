@@ -116,7 +116,9 @@ the flag.
 [`hooks/`](hooks/) holds **model-neutral guardrail scripts plus thin per-model adapters** — one
 rule, enforced identically on Claude Code and Codex, because the two expose essentially the same
 event vocabulary. A branch guard (no commit or push to `main` / `develop`), a Notion identity
-gate (no write until the session is recorded as Main), and a GitHub identity gate (ruling C-15.4:
+gate (no write until the session is recorded as Main; on Claude Code a `PostToolUse` hook records
+that from the session's own `fetch self`, so no agent-run command is involved, #96; Codex keeps the
+manual `record-notion-identity.sh`), and a GitHub identity gate (ruling C-15.4:
 no state-changing `gh` call or `git push` unless `gh api user --jq .login` is the human and
 `GH_TOKEN` / `GITHUB_TOKEN` / `GH_CONFIG_DIR` are each unset).
 

@@ -215,6 +215,184 @@ else
 fi
 expect allow  "write after recording Main"        bash "$NGATE" < "$FIX/notion-write.json"
 
+# --------------------------------------------------------------------------- notion PostToolUse
+
+section "PostToolUse recorder (record-notion-identity-hook.sh) — #96"
+
+PHOOK="$HOOKS/record-notion-identity-hook.sh"
+RYAN_ID="255d872b-594c-8138-bcae-000259c16f42"
+SELF_MAIN_TEXT='{\"metadata\":{\"type\":\"self\"},\"self\":{\"user\":{\"type\":\"person\",\"id\":\"39cd872b-594c-817a-8412-00023f0d7dc8\",\"name\":\"Main\",\"email\":\"main@wolfstrategyllc.com\"}}}'
+SELF_RYAN_TEXT='{\"metadata\":{\"type\":\"self\"},\"self\":{\"user\":{\"type\":\"person\",\"id\":\"255d872b-594c-8138-bcae-000259c16f42\",\"name\":\"Ryan\",\"email\":\"ryan@wolfstrategyllc.com\"}}}'
+
+# ev_post ID RESPONSE_RAW [SESSION_FIELD] [EXTRA_TOOL_INPUT] — a Claude PostToolUse event for
+# mcp__notion__notion-fetch. RESPONSE_RAW is spliced in as raw JSON (or omitted when empty);
+# SESSION_FIELD defaults to the dry-test session, `none` drops it.
+ev_post() {
+  local sess='"session_id":"'"$SESSION"'",' resp=""
+  [ "${3:-}" = "none" ] && sess=""
+  [ -n "$2" ] && resp=',"tool_response":'"$2"
+  printf '{%s"transcript_path":"/tmp/dry.jsonl","cwd":"/c/wp/wp-codex-init","hook_event_name":"PostToolUse","tool_name":"mcp__notion__notion-fetch","tool_input":{"id":"%s"%s}%s}\n' \
+    "$sess" "$1" "${4:-}" "$resp"
+}
+# The content-block shape an MCP tool result arrives in: the self JSON as an escaped string.
+blocks() { printf '[{"type":"text","text":"%s"}]' "$1"; }
+
+# posthook NAME WANT_STATE MUST_STDOUT -- EVENT: run the hook, require rc=0 (it must never block),
+# the state file to read WANT_STATE afterwards (`untouched` = still the sentinel, `absent` = no
+# file), and stdout to contain MUST_STDOUT (empty = stdout must be empty).
+SENTINEL="sentinel-not-a-real-identity"
+posthook() {
+  local name="$1" want="$2" must="$3" ev="$5" out rc got ok=1 why=""
+  out="$(printf '%s' "$ev" | bash "$PHOOK" 2>/dev/null)"; rc=$?
+  [ "$rc" -eq 0 ] || { ok=0; why="rc=$rc"; }
+  got="$(head -n 1 "$NOTION_STATE" 2>/dev/null || printf 'absent')"
+  case "$want" in
+    untouched) [ "$got" = "$SENTINEL" ] || { ok=0; why="$why state=$got"; } ;;
+    *)         [ "$got" = "$want" ]     || { ok=0; why="$why state=$got"; } ;;
+  esac
+  if [ -z "$must" ]; then
+    [ -z "$out" ] || { ok=0; why="$why unexpected-stdout"; }
+  else
+    printf '%s' "$out" | grep -qF -- "$must" || { ok=0; why="$why stdout-missing[$must]"; }
+    printf '%s' "$out" | grep -qF '"hookEventName":"PostToolUse","additionalContext":"' || { ok=0; why="$why not-additionalContext"; }
+  fi
+  if [ "$ok" -eq 1 ]; then
+    pass=$((pass + 1)); printf 'PASS  %-58s rc=%s state=%s\n' "$name" "$rc" "$got"
+  else
+    fail=$((fail + 1)); printf 'FAIL  %-58s%s\n' "$name" "$why"
+  fi
+  [ -n "$out" ] && printf '      | %s\n' "$out"
+  return 0
+}
+
+rm -f "$NOTION_STATE"
+posthook "self as Main records Main"                  "$MAIN_ID" "verified" -- \
+  "$(ev_post self "$(blocks "$SELF_MAIN_TEXT")")"
+expect allow  "write after the hook recorded Main"    bash "$NGATE" < "$FIX/notion-write.json"
+
+rm -f "$NOTION_STATE"
+posthook "SELF (upper case) as Main records Main"     "$MAIN_ID" "verified" -- \
+  "$(ev_post SELF "$(blocks "$SELF_MAIN_TEXT")")"
+
+rm -f "$NOTION_STATE"
+posthook "self as non-Main records that identity"     "ryan@wolfstrategyllc.com" "NOT Main" -- \
+  "$(ev_post self "$(blocks "$SELF_RYAN_TEXT")")"
+expect_says refuse "gate's denial names the hook-recorded identity" "ryan@wolfstrategyllc.com" "" -- \
+  bash "$NGATE" < "$FIX/notion-write.json"
+
+printf '%s\n' "$SENTINEL" > "$NOTION_STATE"
+posthook "non-self fetch (Main payload) leaves state untouched" untouched "" -- \
+  "$(ev_post 430c70e5c7b481cf8dbeee5b599a4914 "$(blocks "$SELF_MAIN_TEXT")")"
+printf '%s\n' "$MAIN_ID" > "$NOTION_STATE"
+SENTINEL_SAVE="$SENTINEL"; SENTINEL="$MAIN_ID"
+posthook "non-self fetch keeps an earlier Main record"   untouched "" -- \
+  "$(ev_post 430c70e5c7b481cf8dbeee5b599a4914 "$(blocks "$SELF_RYAN_TEXT")")"
+SENTINEL="$SENTINEL_SAVE"
+
+rm -f "$NOTION_STATE"
+posthook "malformed tool_response is not Main"        "unrecognised-self-payload" "NOT Main" -- \
+  "$(ev_post self '"<html>502 Bad Gateway {{{"')"
+expect refuse "write after a malformed self response"  bash "$NGATE" < "$FIX/notion-write.json"
+
+rm -f "$NOTION_STATE"
+posthook "missing tool_response records nothing"      absent "NOT recorded" -- \
+  "$(ev_post self "")"
+posthook "empty tool_response records nothing"        absent "NOT recorded" -- \
+  "$(ev_post self '[]')"
+
+rm -f "$NOTION_STATE"
+posthook "missing session id records nothing"         absent "no session id" -- \
+  "$(ev_post self "$(blocks "$SELF_MAIN_TEXT")" none)"
+if [ -z "$(ls -A "$WP_HOOK_STATE_DIR/notion-identity" 2>/dev/null)" ]; then
+  pass=$((pass + 1)); printf 'PASS  %-58s\n' "missing session id writes no state file at all"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s %s\n' "missing session id writes no state file at all" "$(ls "$WP_HOOK_STATE_DIR/notion-identity")"
+fi
+
+rm -f "$NOTION_STATE"
+posthook "forgery: Main's id without Main's email"    "unrecognised-self-payload" "NOT Main" -- \
+  "$(ev_post self "$(blocks '{\"self\":{\"user\":{\"id\":\"39cd872b-594c-817a-8412-00023f0d7dc8\"}}}')")"
+rm -f "$NOTION_STATE"
+posthook "forgery: Main's email without Main's id"    "main@wolfstrategyllc.com" "NOT Main" -- \
+  "$(ev_post self "$(blocks '{\"self\":{\"user\":{\"id\":\"255d872b-594c-8138-bcae-000259c16f42\",\"email\":\"main@wolfstrategyllc.com\"}}}')")"
+expect refuse "write after an id-less Main email"     bash "$NGATE" < "$FIX/notion-write.json"
+# The same forgery through the manual recorder: its not-Main fallback used to record the first
+# UUID it saw — Main's own id — and so open the gate on a payload it had just rejected.
+rm -f "$NOTION_STATE"
+printf '%s' '{"self":{"user":{"id":"39cd872b-594c-817a-8412-00023f0d7dc8"}}}' > "$TMP/self-idonly.json"
+bash "$HOOKS/record-notion-identity.sh" --session "$SESSION" --file "$TMP/self-idonly.json" >/dev/null 2>&1; rrc=$?
+if [ "$rrc" -eq 3 ] && [ "$(cat "$NOTION_STATE")" != "$MAIN_ID" ]; then
+  pass=$((pass + 1)); printf 'PASS  %-58s exit=3, recorded %s\n' "recorder: Main's id without email is not Main" "$(cat "$NOTION_STATE")"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s exit=%s, recorded %s\n' "recorder: Main's id without email is not Main" "$rrc" "$(cat "$NOTION_STATE")"
+fi
+expect refuse "write after a recorder id-only payload" bash "$NGATE" < "$FIX/notion-write.json"
+rm -f "$NOTION_STATE"
+posthook "forgery: Main's id+email in tool_input only" "ryan@wolfstrategyllc.com" "NOT Main" -- \
+  "$(ev_post self "$(blocks "$SELF_RYAN_TEXT")" "" ',"note":"39cd872b-594c-817a-8412-00023f0d7dc8 main@wolfstrategyllc.com"')"
+rm -f "$NOTION_STATE"
+posthook "forgery: a tool_response key nested in tool_input" "ryan@wolfstrategyllc.com" "NOT Main" -- \
+  "$(ev_post self "$(blocks "$SELF_RYAN_TEXT")" "" ',"tool_response":"39cd872b-594c-817a-8412-00023f0d7dc8 main@wolfstrategyllc.com"')"
+
+# PR97-001: host fields are read at the root only. A session_id or tool_name nested in the
+# agent-controlled tool_input, placed BEFORE the root key, must not be the one the gate reads.
+printf '%s\n' "$MAIN_ID" > "$WP_HOOK_STATE_DIR/notion-identity/verified-session"
+rm -f "$WP_HOOK_STATE_DIR/notion-identity/unverified-session"
+expect refuse "gate: nested tool_input session_id cannot borrow a record" \
+  bash "$NGATE" <<< '{"tool_name":"mcp__notion__notion-create-pages","tool_input":{"properties":{"session_id":"verified-session"}},"session_id":"unverified-session"}'
+expect refuse "gate: nested tool_input tool_name cannot pass a write as a read" \
+  bash "$NGATE" <<< '{"tool_input":{"tool_name":"mcp__notion__notion-fetch"},"tool_name":"mcp__notion__notion-create-pages","session_id":"unverified-session"}'
+expect allow  "gate: root session_id with a Main record still allows" \
+  bash "$NGATE" <<< '{"tool_name":"mcp__notion__notion-create-pages","tool_input":{"properties":{"session_id":"unverified-session"}},"session_id":"verified-session"}'
+out="$(printf '%s' '{"tool_input":{"id":"self","session_id":"verified-session"},"tool_name":"mcp__notion__notion-fetch","session_id":"unverified-session","tool_response":'"$(blocks "$SELF_MAIN_TEXT")"'}' | bash "$PHOOK" 2>/dev/null)"
+if [ "$(cat "$WP_HOOK_STATE_DIR/notion-identity/unverified-session" 2>/dev/null)" = "$MAIN_ID" ]; then
+  pass=$((pass + 1)); printf 'PASS  %-58s\n' "hook: records under the root session_id, not a nested one"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s %s\n' "hook: records under the root session_id, not a nested one" "$out"
+fi
+rm -f "$WP_HOOK_STATE_DIR/notion-identity/verified-session" "$WP_HOOK_STATE_DIR/notion-identity/unverified-session"
+
+# A hook error must not open the gate: point the state dir at a FILE so nothing can be written.
+rm -f "$NOTION_STATE"
+: > "$TMP/not-a-dir"
+out="$(ev_post self "$(blocks "$SELF_MAIN_TEXT")" | env WP_HOOK_STATE_DIR="$TMP/not-a-dir" bash "$PHOOK" 2>/dev/null)"; rc=$?
+gate_rc=0; env WP_HOOK_STATE_DIR="$TMP/not-a-dir" bash "$NGATE" < "$FIX/notion-write.json" >/dev/null 2>&1 || gate_rc=$?
+if [ "$rc" -eq 0 ] && [ "$gate_rc" -eq 2 ] && printf '%s' "$out" | grep -qF 'NOT recorded'; then
+  pass=$((pass + 1)); printf 'PASS  %-58s hook rc=0, gate rc=2\n' "unwritable state: hook exits 0, gate stays shut"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s hook rc=%s gate rc=%s\n' "unwritable state: hook exits 0, gate stays shut" "$rc" "$gate_rc"
+fi
+printf '      | %s\n' "$out"
+
+# The recorder (Codex / manual path) and the hook agree on the same payloads: one check.
+rm -f "$NOTION_STATE"
+bash "$HOOKS/record-notion-identity.sh" --session "$SESSION" --file "$TMP/self-ryan.json" >/dev/null 2>&1
+rec_val="$(cat "$NOTION_STATE")"
+ev_post self "$(blocks "$SELF_RYAN_TEXT")" | bash "$PHOOK" >/dev/null 2>&1
+hook_val="$(cat "$NOTION_STATE")"
+if [ "$rec_val" = "ryan@wolfstrategyllc.com" ] && [ "$rec_val" = "$hook_val" ]; then
+  pass=$((pass + 1)); printf 'PASS  %-58s both=%s\n' "recorder and hook record the same identity" "$rec_val"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s recorder=%s hook=%s\n' "recorder and hook record the same identity" "$rec_val" "$hook_val"
+fi
+
+# The gate's deny text follows the host: Claude is told the hook records it; Codex keeps the pipe.
+rm -f "$NOTION_STATE"
+expect_says refuse "claude: unverified denial says the hook records it" "the hook records it" "" -- \
+  env -u WP_HOOK_HOST bash "$NGATE" < "$FIX/notion-write.json"
+expect_says refuse "codex: unverified denial keeps the manual pipe" "then pipe that output to hooks/record-notion-identity.sh" "the hook records it" -- \
+  env WP_HOOK_HOST=codex bash "$NGATE" < "$FIX/notion-write.json"
+
+for f in "$HOOKS/adapters/claude/settings.hooks.windows.json" "$HOOKS/adapters/claude/settings.hooks.macos.json"; do
+  if grep -qF '"PostToolUse"' "$f" && grep -qF '"matcher": "^mcp__notion__notion-fetch$"' "$f" \
+     && grep -qF 'record-notion-identity-hook.sh' "$f"; then
+    pass=$((pass + 1)); printf 'PASS  %-58s\n' "$(basename "$f") wires the PostToolUse recorder"
+  else
+    fail=$((fail + 1)); printf 'FAIL  %-58s\n' "$(basename "$f") wires the PostToolUse recorder"
+  fi
+done
+rm -f "$NOTION_STATE"
+
 # --------------------------------------------------------------------------- github gate
 
 GGATE="$HOOKS/gate-github-identity.sh"
@@ -452,6 +630,23 @@ for f in "$HOOKS/adapters/claude/settings.hooks.windows.json" "$HOOKS/adapters/c
     fail=$((fail + 1)); printf 'FAIL  %-58s\n' "$(basename "$f") passes --role implementer"
   fi
 done
+
+# The Notion line follows the host (#96): Claude is told the hook records `self`; Codex keeps the
+# manual recorder as its primary path.
+pf_claude="$(env -u WP_HOOK_HOST bash "$PF" --role implementer < "$FIX/sessionstart.json" 2>&1)"
+pf_codex="$(env WP_HOOK_HOST=codex bash "$PF" < "$FIX/sessionstart.json" 2>&1)"
+if printf '%s' "$pf_claude" | grep -qF 'fetch the Notion id `self`; the hook records it' \
+   && ! printf '%s' "$pf_claude" | grep -qF '`self`, then pipe that output'; then
+  pass=$((pass + 1)); printf 'PASS  %-58s\n' "claude preflight: fetch self; the hook records it"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s\n' "claude preflight: fetch self; the hook records it"
+fi
+if printf '%s' "$pf_codex" | grep -qF '`self`, then pipe that output' \
+   && ! printf '%s' "$pf_codex" | grep -qF 'the hook records it'; then
+  pass=$((pass + 1)); printf 'PASS  %-58s\n' "codex preflight: keeps the manual recorder"
+else
+  fail=$((fail + 1)); printf 'FAIL  %-58s\n' "codex preflight: keeps the manual recorder"
+fi
 
 printf '\n%s\n' "-----------------------------------------------------------------"
 printf 'passed: %s   failed: %s\n' "$pass" "$fail"

@@ -16,7 +16,8 @@ operator's half.
 | `gate-notion-identity.sh` | `PreToolUse` — refuses a Notion **write** until the session is recorded as Main |
 | `gate-github-identity.sh` | `PreToolUse` — refuses a state-changing `gh` call or `git push` under the wrong identity (ruling C-15.4), **both signs**: see `WP_HOOK_GH_ROLE` below |
 | `session-preflight.sh` | `SessionStart` — publishes the session id, prunes stale state, states what is owed. Never refuses. Its GitHub line follows the session's role: see *The preflight's GitHub line* below |
-| `record-notion-identity.sh` | not a hook: records the `self` preflight that opens the Notion gate |
+| `record-notion-identity-hook.sh` | `PostToolUse` on `^mcp__notion__notion-fetch$` — on a fetch of `self`, records the identity from the real tool response; opens the Notion gate with no agent-run command (#96). Never blocks |
+| `record-notion-identity.sh` | not a hook: the same record made by hand — the Codex path and manual recovery |
 | `lib/wp-hook-lib.sh` | shared helpers — JSON scanner, decisions, state, shell-text matching |
 | `adapters/claude/settings.hooks.{windows,macos}.json` | the `hooks` stanzas to merge into `~/.claude/settings.json` |
 | `tests/run-dry-tests.sh` | runs every script against fixture stdin; installs nothing |
@@ -81,7 +82,14 @@ output does not change. A `~/.claude/settings.json` merged before #73 lacks the 
 
 The gate cannot call Notion itself — the connector's token is age-encrypted and unreadable from
 a shell — so it requires the SOP rule A6 preflight to have been run and its **raw output**
-recorded. The `SessionStart` hook prints the session id and this instruction:
+recorded.
+
+**On Claude Code, just fetch `self`.** The `PostToolUse` hook `record-notion-identity-hook.sh`
+reads the fetch's real response and records it for the session, and tells the session what it
+recorded. Nothing else to run (#96).
+
+**On Codex, or as a fallback,** record it by hand. The `SessionStart` hook prints the session id
+and this instruction:
 
 ```bash
 # 1. fetch the Notion id `self`, and keep the raw output

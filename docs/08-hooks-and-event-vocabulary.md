@@ -152,7 +152,8 @@ name the one experiment that settles it** — the first real session with the ho
 | [`gate-notion-identity.sh`](../hooks/gate-notion-identity.sh) | `PreToolUse` | `^mcp__notion__` | refuses a Notion **write** until the session's identity is recorded as Main |
 | [`gate-github-identity.sh`](../hooks/gate-github-identity.sh) | `PreToolUse` | `^(Bash\|PowerShell)$` | refuses a state-changing `gh` call or `git push` under the wrong identity (C-15.4) |
 | [`session-preflight.sh`](../hooks/session-preflight.sh) | `SessionStart` | — | publishes the session id, prunes stale state, states what is still owed, including the GitHub rule for the session's role. Never refuses |
-| [`record-notion-identity.sh`](../hooks/record-notion-identity.sh) | *not a hook* | — | records the `self` preflight result that opens the Notion gate |
+| [`record-notion-identity-hook.sh`](../hooks/record-notion-identity-hook.sh) | `PostToolUse` | `^mcp__notion__notion-fetch$` | on a fetch of `self` only, records the identity from the real `tool_response`, the result that opens the Notion gate (#96). Never blocks the fetch |
+| [`record-notion-identity.sh`](../hooks/record-notion-identity.sh) | *not a hook* | — | the same record, made by hand from piped `self` output: the Codex path (no MCP `PostToolUse` there) and manual recovery |
 
 ## 5. What each gate can and cannot know
 
@@ -171,6 +172,21 @@ function, not a proof of provenance: a session determined to fabricate a payload
 it. The failure it is built for is the one that actually happened on 2026-08-28 — a
 re-authorisation against a browser signed in as `ryan@`, which printed *"Successfully logged
 in"* and bound the wrong identity — not an adversary.
+
+**Who records the `self` result (#96).** On Claude Code it is the `PostToolUse` hook
+`record-notion-identity-hook.sh`, not the agent. The original design had the agent pipe its own
+`self` output into `record-notion-identity.sh`; auto mode's safety classifier blocked that
+command — reasonably, since it reads as an agent writing the pass that opens a security gate on
+itself — and every Notion write in the session was then refused. The hook takes the payload from
+the host's root-level `tool_response` (never from `tool_input`, which the agent controls), acts
+only when `tool_input.id` is `self`, applies the one containment check both paths share
+(`wp_notion_payload_is_main`: Main's id **and** Main's email), writes the same state file, and
+hands the session `additionalContext` saying what it recorded. It **fails open on recording and
+never on writing**: it always exits 0, so it cannot block the fetch, and any error leaves the
+state absent or non-Main, so the gate — which fails closed — keeps refusing. The preflight line
+and the gate's denial on Claude hosts now say *"fetch `self`; the hook records it"* and name the
+manual pipe only as the fallback. Codex has no MCP `PostToolUse` and keeps the manual recorder as
+its primary path (`WP_HOOK_HOST=codex` selects that wording).
 
 **The GitHub identity gate** (ruling C-15.4, Claude side) makes three checks before any
 state-changing `gh` call or `git push`:

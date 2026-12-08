@@ -5,8 +5,9 @@
 # Never refuses anything. SessionStart is not a gate — it is the one moment a script and the
 # session can agree on an identifier, and both identity gates need one:
 #   * gate-notion-identity.sh keys its verification on the session id;
-#   * record-notion-identity.sh has to be told which session it is recording for, and the agent
-#     has no other way to learn its own id.
+#   * record-notion-identity.sh (the Codex and manual-recovery path) has to be told which
+#     session it is recording for, and the agent has no other way to learn its own id. On Claude
+#     Code the PostToolUse hook reads the id from its own event instead (#96).
 # Claude Code adds a SessionStart hook's stdout to the session's context, so printing the id is
 # what closes that loop.
 #
@@ -55,8 +56,16 @@ find "$state/notion-identity" "$state/gh-login" -type f -mtime +1 -exec rm -f {}
 if [ -n "$session" ]; then
   printf '%s\n' "$session" > "$state/current-session" 2>/dev/null || true
   printf 'Wolfpack hooks are active in this session (session_id: %s).\n' "$session"
-  printf -- '- Notion writes are refused until the identity preflight is recorded: fetch the Notion id `self`, then pipe that output to `bash "%s/record-notion-identity.sh" --session %s`.\n' \
-    "$WP_HOOK_DIR" "$session"
+  # On Claude Code the PostToolUse hook records the `self` fetch itself, so the manual pipe is
+  # only the fallback (#96). Codex has no MCP PostToolUse, so it keeps the manual recorder.
+  case "$(wp_hook_host)" in
+    claude)
+      printf -- '- Notion writes are refused until the identity preflight is recorded: fetch the Notion id `self`; the hook records it. Fallback only if a write is still refused: pipe that output to `bash "%s/record-notion-identity.sh" --session %s`.\n' \
+        "$WP_HOOK_DIR" "$session" ;;
+    *)
+      printf -- '- Notion writes are refused until the identity preflight is recorded: fetch the Notion id `self`, then pipe that output to `bash "%s/record-notion-identity.sh" --session %s`.\n' \
+        "$WP_HOOK_DIR" "$session" ;;
+  esac
 else
   printf 'Wolfpack hooks are active in this session (no session id in the event payload).\n'
 fi
