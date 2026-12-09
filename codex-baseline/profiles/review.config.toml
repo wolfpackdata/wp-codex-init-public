@@ -31,12 +31,27 @@
 # reviewer that cannot reach api.github.com cannot read the PR it was asked to
 # review.
 #
-# A review is low-volume and high-consequence, so this profile buys depth with
-# reasoning effort rather than with the frontier model. gpt-6-astra is overkill
-# here; the base config keeps Astra for interactive work, while Terra at high
-# effort gives the reviewer the deliberate scrutiny this role rewards.
+# The reviewer gets the STRONGEST current model, pinned on purpose (#105). The
+# earlier reason for a mid-tier reviewer ("Astra is overkill") was about cost per
+# run; at roughly twenty reviews a week the cost is small, and a review's whole
+# value is its depth, so depth wins. gpt-6.2-astra at high effort is the pick.
+#
+# This is the ONLY model pin in the setup, and that is deliberate: a review should
+# be reproducible, so the reviewer names its model. Interactive work does not --
+# the base config.toml carries no `model` key and follows OpenAI's recommended
+# model, so it cannot go stale the way gpt-5.6-terra did here (hidden in the model
+# cache on 2026-12-09, retiring 2026-12-23).
+#
+# review_model is set to the same slug so `/review` inside an interactive session
+# reviews with the same model as `codex exec -p review`. Without it /review uses
+# the session's model, and the two review paths would quietly disagree.
+#
+# A pin goes stale without any error: Codex keeps running a retired slug until the
+# server migrates it. Verify-CodexSetup.ps1 therefore warns when a pinned model is
+# missing from the CLI's model cache or marked hidden/legacy there.
 
-model                  = "gpt-5.6-terra"
+model                  = "gpt-6.2-astra"
+review_model           = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 sandbox_mode           = "workspace-write"
 approval_policy        = "never"

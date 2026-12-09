@@ -70,9 +70,15 @@ param(
 # Keys and values this repo's profiles are allowed to use. Deliberately a small
 # allowlist rather than Codex's full schema: a profile should be a handful of
 # deliberate overrides, and anything outside this set deserves a second look.
+#
+# The effort list is the set Codex's model cache reports for the current models
+# (measured 2026-12-09, client 0.174.0): low, medium, high, xhigh, max, ultra.
+# `minimal` no longer exists, and a validator that still accepted it would pass a
+# profile Codex quietly runs at some other effort (#105).
 $AllowedKeys = @{
     'model'                  = $null   # any string
-    'model_reasoning_effort' = @('minimal', 'low', 'medium', 'high')
+    'review_model'           = $null   # any string; the model `/review` uses (#105)
+    'model_reasoning_effort' = @('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
     'sandbox_mode'           = @('read-only', 'workspace-write', 'danger-full-access')
     'approval_policy'        = @('untrusted', 'on-failure', 'on-request', 'never')
 }
@@ -129,6 +135,27 @@ function Get-RenderedProfile {
     [System.IO.File]::ReadAllText($Path).Replace('__GH_REVIEWER_DIR__', $GhReviewerDir)
 }
 
+function Get-BaseModelPin {
+    # The top-level `model` value in a base config.toml, or $null when there is none. Pure:
+    # it reads only the text it is given, so Test-Scripts.ps1 can lift it out by AST and
+    # hand it fixtures.
+    #
+    # Only keys BEFORE the first [table] header are top-level in TOML. A `model = ...` under
+    # [profiles.x] or [mcp_servers.y] is someone else's setting, not a base pin, and reporting
+    # it would send the operator to delete the wrong line.
+    param([AllowEmptyString()] [string] $ConfigText)
+    if ([string]::IsNullOrEmpty($ConfigText)) { return $null }
+    foreach ($line in ($ConfigText -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -eq '' -or $t.StartsWith('#')) { continue }
+        if ($t.StartsWith('[')) { return $null }
+        if ($t -match '^model\s*=\s*(.+?)\s*(#.*)?$') {
+            return $Matches[1].Trim().Trim('"', "'")
+        }
+    }
+    return $null
+}
+
 if (-not (Test-Path -LiteralPath $sourceDir)) { throw "No profiles at '$sourceDir'." }
 
 $profiles = Get-ChildItem -LiteralPath $sourceDir -Filter '*.config.toml' -File
@@ -172,6 +199,25 @@ if (-not $Validate) {
             [System.IO.File]::WriteAllText($target, $rendered, (New-Object System.Text.UTF8Encoding($false)))
             Write-Host ("[WRITE] {0} -> {1}" -f $p.Name, $target) -ForegroundColor Green
         }
+    }
+}
+
+# --- Base config: recommend, never edit -------------------------------------------
+#
+# The base config.toml should carry no `model` key, so interactive work follows OpenAI's
+# recommended model instead of going stale behind a hand pin (#105). The base config is
+# hand-maintained and holds far more than this repo owns -- plugins, MCP servers, trusted
+# projects -- so this script NEVER writes it. A pin found there is left exactly as it is
+# and the operator is told what to do about it; whether to keep it is their call.
+$baseConfig = Join-Path $codexHome 'config.toml'
+if (Test-Path -LiteralPath $baseConfig) {
+    $basePin = Get-BaseModelPin -ConfigText ([System.IO.File]::ReadAllText($baseConfig))
+    if ($null -ne $basePin) {
+        Write-Host ''
+        Write-Host ("[NOTE] {0} pins model = ""{1}"" (left unchanged)." -f $baseConfig, $basePin) -ForegroundColor Yellow
+        Write-Host '       Recommendation: remove that top-level `model` line so interactive work' -ForegroundColor DarkGray
+        Write-Host '       follows OpenAI''s recommended model and cannot go stale. The review profile' -ForegroundColor DarkGray
+        Write-Host '       keeps its own pin, which is the only one a review needs.' -ForegroundColor DarkGray
     }
 }
 

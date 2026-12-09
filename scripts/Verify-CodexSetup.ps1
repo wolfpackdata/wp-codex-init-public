@@ -9,7 +9,11 @@
       3. The required MCP servers are configured.
       4. Each required server is authenticated.
       5. THE ONE THAT MATTERS -- the Notion connection resolves `self` to Main.
-      6. Codex's instruction files (global + repo AGENTS.md) are present and not truncated.
+      6. Codex's instruction files (global + repo AGENTS.md) are present and not truncated,
+         the role profiles are valid, and every PINNED model (the review profile's
+         `model` / `review_model`, and any base config.toml `model`) is present in the
+         CLI's model cache and not marked hidden/legacy there -- a WARNING, never a
+         failure (#105).
       7. The AI Reviewer can reach GitHub -- its own GH_CONFIG_DIR, a FILE-based token,
          time left on that token, a credential AND a login compared against the human's,
          a triage-not-admin ceiling on this repo, and a PAT that reaches the org.
@@ -367,6 +371,80 @@ function Get-ToolchainVerdict {
         ) -join "`n         ") }
 }
 
+# The value of a TOP-LEVEL key in TOML text, or $null. Only keys before the first [table]
+# header are top-level; a `model` under [profiles.x] is not the base pin. Pure, for the same
+# reason as the verdicts above: Test-Scripts.ps1 lifts it out by AST and feeds it fixtures.
+function Get-TopLevelTomlValue {
+    param(
+        [AllowEmptyString()] [string] $Text,
+        [Parameter(Mandatory = $true)] [string] $Key
+    )
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    $pattern = '^' + [regex]::Escape($Key) + '\s*=\s*(.+?)\s*(#.*)?$'
+    foreach ($line in ($Text -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -eq '' -or $t.StartsWith('#')) { continue }
+        if ($t.StartsWith('[')) { return $null }
+        if ($t -match $pattern) { return $Matches[1].Trim().Trim('"', "'") }
+    }
+    return $null
+}
+
+# Judge each pinned model against the CLI's model cache (`models_cache.json`'s `models`
+# array). Returns the Test-Step contract: Ok when every pin is listed and current, otherwise
+# Warn with one line per problem pin. Never a FAIL -- see the check for why. Pure: the caller
+# reads the files; this only compares, so the verdicts can be proved with fixtures (#105).
+#
+# A pin is a problem when the slug is ABSENT from the cache, or present but:
+#   visibility other than 'list'  -- hidden from the picker (how gpt-5.6-terra was measured)
+#   an `upgrade` block            -- scheduled for retirement; names the replacement
+#   a description starting Legacy -- OpenAI's own label for a superseded model
+function Get-PinnedModelVerdict {
+    param(
+        [object[]] $Pins,
+        [object[]] $Catalog,
+        [string] $CachePath
+    )
+    $pinList = @($Pins | Where-Object { $null -ne $_ })
+    if ($pinList.Count -eq 0) {
+        return @{ Ok = $true; Detail = 'No model pins found (the base config follows the recommended model).' }
+    }
+    $models = @($Catalog | Where-Object { $null -ne $_ })
+    if ($models.Count -eq 0) {
+        return @{ Ok = $false; Warn = $true
+            Detail = "Could not read a model list from $CachePath, so the pins were not checked. Start Codex once to populate it." }
+    }
+
+    $problems = @()
+    $fine     = @()
+    foreach ($p in $pinList) {
+        $entry = $models | Where-Object { $_.slug -eq $p.Model } | Select-Object -First 1
+        if ($null -eq $entry) {
+            $problems += ("{0} = {1}: not in the CLI's model list" -f $p.Where, $p.Model)
+            continue
+        }
+        $why = @()
+        if ($entry.visibility -ne 'list') { $why += ("hidden (visibility '{0}')" -f $entry.visibility) }
+        if ($null -ne $entry.upgrade) {
+            $u = "retiring"
+            if ($entry.upgrade.retirement_at) { $u += (" {0}" -f $entry.upgrade.retirement_at) }
+            if ($entry.upgrade.model)         { $u += (", replacement {0}" -f $entry.upgrade.model) }
+            $why += $u
+        }
+        if ([string]$entry.description -match '^\s*Legacy\b') { $why += 'described as legacy' }
+        if ($why.Count -gt 0) {
+            $problems += ("{0} = {1}: {2}" -f $p.Where, $p.Model, ($why -join '; '))
+        } else {
+            $fine += ("{0} = {1}" -f $p.Where, $p.Model)
+        }
+    }
+    if ($problems.Count -eq 0) {
+        return @{ Ok = $true; Detail = ($fine -join '; ') }
+    }
+    $lines = $problems + @('Re-pin to a current model (codex-baseline/profiles, then .\scripts\Install-CodexProfiles.ps1), or remove a base config.toml pin.')
+    @{ Ok = $false; Warn = $true; Detail = ($lines -join "`n         ") }
+}
+
 # Servers this setup considers required, and whether they must be authenticated.
 $RequiredServers = @(
     [pscustomobject]@{ Name = 'notion'; MustAuth = $true }
@@ -510,6 +588,50 @@ Test-Step 'Codex role profiles installed and valid' {
     # A silently-ignored typo leaves a review running at medium effort with a
     # writable sandbox while you believe otherwise -- worth failing loudly.
     @{ Ok = $false; Detail = "A profile is invalid or missing. Fix: .\scripts\Install-CodexProfiles.ps1" }
+}
+
+# A model pin goes stale with no error at all: Codex keeps sending a slug the picker has
+# dropped until the server migrates or refuses it, and the review header is the first place
+# anyone sees the difference. That is how the review profile came to pin gpt-5.6-terra a week
+# after OpenAI hid it (#105). The CLI's own model cache already carries the signal -- each
+# entry's `visibility` ('list' or 'hide'), an `upgrade` block naming the replacement and the
+# retirement date, and a description that starts "Legacy" -- so the check is a read of a file
+# Codex keeps current, with no model turn and no network.
+#
+# WARN, not FAIL: a hidden model still answers until its retirement date, so the setup is
+# working; it is about to stop working, and the operator should know before it does. A cache
+# that is absent or unreadable is also a WARN -- the check could not run, which is different
+# from the pins being fine.
+Test-Step 'Pinned models are current in the CLI model cache' {
+    $pins = @()
+    $profilePath = Join-Path $codexHome 'review.config.toml'
+    if (Test-Path -LiteralPath $profilePath) {
+        $text = [System.IO.File]::ReadAllText($profilePath)
+        foreach ($k in @('model', 'review_model')) {
+            $v = Get-TopLevelTomlValue -Text $text -Key $k
+            if ($null -ne $v) { $pins += [pscustomobject]@{ Where = "review.config.toml $k"; Model = $v } }
+        }
+    }
+    $basePath = Join-Path $codexHome 'config.toml'
+    if (Test-Path -LiteralPath $basePath) {
+        $v = Get-TopLevelTomlValue -Text ([System.IO.File]::ReadAllText($basePath)) -Key 'model'
+        if ($null -ne $v) { $pins += [pscustomobject]@{ Where = 'config.toml model'; Model = $v } }
+    }
+
+    $cachePath = Join-Path $codexHome 'models_cache.json'
+    $catalog = $null
+    if (Test-Path -LiteralPath $cachePath) {
+        # -Encoding UTF8 for the same reason as everywhere else in this file: 5.1 reads ANSI
+        # by default and the cache is UTF-8.
+        # A parse failure degrades to "not checked" (WARN), not a FAIL: Windows PowerShell
+        # 5.1's ConvertFrom-Json caps input at ~2 MB, and the cache is ~0.6 MB and growing.
+        try {
+            $catalog = @((Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json).models)
+        } catch {
+            $catalog = $null
+        }
+    }
+    Get-PinnedModelVerdict -Pins $pins -Catalog $catalog -CachePath $cachePath
 }
 
 Test-Step 'Repo AGENTS.md present' {

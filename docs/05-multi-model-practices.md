@@ -216,6 +216,15 @@ across both.
 Config profiles (`codex exec -p review`) make this a per-invocation choice. Same idea applies
 to sandbox mode, and probably to model choice as the roster changes.
 
+Model choice is where a pin goes stale without telling you. The review profile pinned
+`gpt-5.6-terra` until #105, a week after OpenAI hid it from the picker. So the setup now pins
+**one** model only: the reviewer's (`gpt-6.2-astra` at `high`, and `review_model` set to the
+same slug so `/review` agrees). A review should be reproducible, so it names its model.
+Interactive work carries no pin and follows OpenAI's recommended model. `Install-CodexProfiles.ps1`
+recommends removing a base `config.toml` pin but never edits that file, and
+`Verify-CodexSetup.ps1` warns when any pin is missing from the CLI's model cache
+(`models_cache.json`) or marked hidden/legacy there.
+
 ## 9. Validate config that fails silently
 
 Codex ignores unknown config fields. `model_reasoning_efort = "high"` is not an error — it

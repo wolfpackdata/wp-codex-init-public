@@ -5,6 +5,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 
 ## [Unreleased]
 
+### Fixed
+- **The review profile pins a current model** (#105). `gpt-5.6-terra` was hidden in the model cache and retires 2026-12-23. The reviewer now runs `gpt-6.2-astra` at `high`, and `review_model` is set to the same slug so `/review` matches. `Install-CodexProfiles.ps1` leaves a base `config.toml` `model` pin alone but recommends removing it. The profile validator's effort allowlist is now `low, medium, high, xhigh, max, ultra`; `minimal` is gone. `Verify-CodexSetup.ps1` warns when a pinned model is missing from the CLI's model cache or marked hidden/legacy there.
+
 ## [1.1.0] — 2026-12-07
 
 Round report: [`docs/reports/v1.1.0-report.md`](docs/reports/v1.1.0-report.md) — the deep record for this round (issues, PRs, verification, follow-ups).

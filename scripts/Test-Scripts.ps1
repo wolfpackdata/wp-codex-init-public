@@ -751,6 +751,222 @@ if ($null -eq $tcFn) {
     }
 }
 
+# --- THE SEVENTH CHECK: model pins and the effort allowlist (#105) ----------------
+# The review profile pinned gpt-5.6-terra a week after OpenAI hid it, and nothing noticed: a
+# stale pin is not an error anywhere. Three pieces now guard that, and each is proved here
+# rather than on a live box, where one run shows one state:
+#   (a) the validator's effort allowlist is exactly the current set -- `minimal` gone,
+#       `xhigh` / `max` / `ultra` accepted -- and `review_model` is an allowed key;
+#   (b) Verify's pin verdict WARNs on a hidden/retiring/legacy or missing slug, passes a
+#       current one, and WARNs (not passes) when it has no model list to judge against;
+#   (c) the installer leaves a base config.toml hand pin byte-for-byte alone but prints the
+#       recommendation, and its validator accepts xhigh and rejects minimal end to end.
+# (a) and (b) lift pure code out of the shipped files by AST. (c) runs the real installer
+# under Windows PowerShell 5.1 against a TEMP CODEX_HOME, set for that child process only --
+# it never reads or writes the real ~/.codex.
+Write-Host ''
+Write-Host 'Model pins and effort allowlist (#105)' -ForegroundColor Cyan
+Write-Host '--------------------------------------'
+
+$pinInstaller = Join-Path $PSScriptRoot 'Install-CodexProfiles.ps1'
+$pinInstAst   = [System.Management.Automation.Language.Parser]::ParseFile($pinInstaller, [ref] $null, [ref] $null)
+
+# (a) The allowlist, read from the file as it ships. The right-hand side is a hashtable
+# literal, so evaluating its text runs nothing but the literal.
+$pinAssign = $pinInstAst.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$AllowedKeys'
+}, $false) | Select-Object -First 1
+if ($null -eq $pinAssign) {
+    $failed++
+    Write-Host '  [FAIL] no $AllowedKeys assignment in Install-CodexProfiles.ps1' -ForegroundColor Red
+} else {
+    $pinAllowed = & ([scriptblock]::Create($pinAssign.Right.Extent.Text))
+    $pinEfforts = @($pinAllowed['model_reasoning_effort'])
+    $pinWant    = @('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+    if ((Compare-Object -ReferenceObject $pinWant -DifferenceObject $pinEfforts -SyncWindow 0) -or $pinEfforts.Count -ne $pinWant.Count) {
+        $failed++
+        Write-Host ("  [FAIL] effort allowlist is '{0}', expected '{1}'" -f ($pinEfforts -join ', '), ($pinWant -join ', ')) -ForegroundColor Red
+    } else {
+        Write-Host ("  [ OK ] effort allowlist is {0} (no minimal)" -f ($pinWant -join ', ')) -ForegroundColor Green
+    }
+    if ($pinAllowed.ContainsKey('review_model')) {
+        Write-Host '  [ OK ] review_model is an allowed profile key' -ForegroundColor Green
+    } else {
+        $failed++
+        Write-Host '  [FAIL] review_model is not an allowed profile key; the review profile would fail validation' -ForegroundColor Red
+    }
+}
+
+# The shipped review profile pins the model the issue chose, and /review agrees with it.
+$pinProfileText = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'codex-baseline\profiles\review.config.toml'))
+foreach ($pinPair in @(@('model', 'gpt-6.2-astra'), @('review_model', 'gpt-6.2-astra'), @('model_reasoning_effort', 'high'))) {
+    $pinRx = '(?m)^' + [regex]::Escape($pinPair[0]) + '\s*=\s*"' + [regex]::Escape($pinPair[1]) + '"\s*$'
+    if ($pinProfileText -match $pinRx) {
+        Write-Host ("  [ OK ] review profile: {0} = {1}" -f $pinPair[0], $pinPair[1]) -ForegroundColor Green
+    } else {
+        $failed++
+        Write-Host ("  [FAIL] review profile does not set {0} = ""{1}""" -f $pinPair[0], $pinPair[1]) -ForegroundColor Red
+    }
+}
+
+# Base-pin detection in the installer: top-level only.
+$pinBaseFn = $pinInstAst.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-BaseModelPin'
+}, $true) | Select-Object -First 1
+if ($null -eq $pinBaseFn) {
+    $failed++
+    Write-Host '  [FAIL] no function named Get-BaseModelPin in Install-CodexProfiles.ps1' -ForegroundColor Red
+} else {
+    . ([scriptblock]::Create($pinBaseFn.Extent.Text))
+    $pinBaseCases = @(
+        [pscustomobject]@{ Label = 'a top-level pin';                     Text = "model = `"gpt-6-astra`"`nmodel_reasoning_effort = `"medium`""; Want = 'gpt-6-astra' }
+        [pscustomobject]@{ Label = 'no pin, only model_reasoning_effort'; Text = "model_reasoning_effort = `"medium`"`n[features]`nx = true"; Want = $null }
+        [pscustomobject]@{ Label = 'a model key inside a table only';     Text = "approval_policy = `"never`"`n[profiles.old]`nmodel = `"gpt-5.5`""; Want = $null }
+        [pscustomobject]@{ Label = 'an empty file';                       Text = '';                                                         Want = $null }
+    )
+    foreach ($c in $pinBaseCases) {
+        $got = Get-BaseModelPin -ConfigText $c.Text
+        if ($got -eq $c.Want) {
+            Write-Host ("  [ OK ] base pin: {0} -> {1}" -f $c.Label, $(if ($null -eq $c.Want) { 'none' } else { $c.Want })) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] base pin: {0}: expected '{1}', got '{2}'" -f $c.Label, $c.Want, $got) -ForegroundColor Red
+        }
+    }
+}
+
+# (b) Verify's verdict. The catalog entries carry the fields the check reads, with the values
+# measured in MENTAT's models_cache.json on 2026-12-09 (client 0.174.0).
+$pinVerifyAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Verify-CodexSetup.ps1'), [ref] $null, [ref] $null)
+$pinVerifyFns = @{}
+foreach ($fnName in @('Get-TopLevelTomlValue', 'Get-PinnedModelVerdict')) {
+    $pinVerifyFns[$fnName] = $pinVerifyAst.FindAll({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName
+    }.GetNewClosure(), $true) | Select-Object -First 1
+}
+if ($null -eq $pinVerifyFns['Get-TopLevelTomlValue'] -or $null -eq $pinVerifyFns['Get-PinnedModelVerdict']) {
+    $failed++
+    Write-Host '  [FAIL] Get-TopLevelTomlValue / Get-PinnedModelVerdict missing from Verify-CodexSetup.ps1' -ForegroundColor Red
+} else {
+    . ([scriptblock]::Create($pinVerifyFns['Get-TopLevelTomlValue'].Extent.Text))
+    . ([scriptblock]::Create($pinVerifyFns['Get-PinnedModelVerdict'].Extent.Text))
+
+    $pinVal = Get-TopLevelTomlValue -Text "# c`nreview_model = 'gpt-6.2-astra'  # why`n[x]`nmodel = `"no`"" -Key 'review_model'
+    $pinNone = Get-TopLevelTomlValue -Text "[x]`nmodel = `"no`"" -Key 'model'
+    if ($pinVal -eq 'gpt-6.2-astra' -and $null -eq $pinNone) {
+        Write-Host '  [ OK ] Verify reads top-level keys only (and strips quotes and comments)' -ForegroundColor Green
+    } else {
+        $failed++
+        Write-Host ("  [FAIL] Get-TopLevelTomlValue: got '{0}' and '{1}'" -f $pinVal, $pinNone) -ForegroundColor Red
+    }
+
+    $pinCatalog = @(
+        [pscustomobject]@{ slug = 'gpt-6.2-astra'; visibility = 'list'; upgrade = $null
+                           description = 'Our most capable model for complex coding and professional work.' }
+        [pscustomobject]@{ slug = 'gpt-5.6-terra'; visibility = 'hide'
+                           upgrade = [pscustomobject]@{ model = 'gpt-6.1-terra'; retirement_at = '2026-12-23T20:00:00Z' }
+                           description = 'Legacy balanced model for agentic coding.' }
+        [pscustomobject]@{ slug = 'gpt-6-sol'; visibility = 'list'; upgrade = $null
+                           description = 'Legacy model for coding and everyday work.' }
+    )
+    $pinPin = { param($m) [pscustomobject]@{ Where = 'review.config.toml model'; Model = $m } }
+    $pinCases = @(
+        [pscustomobject]@{ Label = 'a current, listed pin (gpt-6.2-astra)'; Pins = @(& $pinPin 'gpt-6.2-astra'); Catalog = $pinCatalog; Want = 'ok' }
+        [pscustomobject]@{ Label = 'the hidden, retiring pin the issue was filed over (gpt-5.6-terra)'; Pins = @(& $pinPin 'gpt-5.6-terra'); Catalog = $pinCatalog; Want = 'warn'; Has = @('gpt-5.6-terra', 'hidden', 'gpt-6.1-terra') }
+        [pscustomobject]@{ Label = 'a listed pin described as Legacy (gpt-6-sol)'; Pins = @(& $pinPin 'gpt-6-sol'); Catalog = $pinCatalog; Want = 'warn'; Has = @('gpt-6-sol', 'legacy') }
+        [pscustomobject]@{ Label = 'a pin missing from the model list'; Pins = @(& $pinPin 'gpt-9-imaginary'); Catalog = $pinCatalog; Want = 'warn'; Has = @('gpt-9-imaginary', 'not in') }
+        [pscustomobject]@{ Label = 'one good pin and one stale pin (the stale one is still named)'; Pins = @((& $pinPin 'gpt-6.2-astra'), (& $pinPin 'gpt-5.6-terra')); Catalog = $pinCatalog; Want = 'warn'; Has = @('gpt-5.6-terra') }
+        [pscustomobject]@{ Label = 'no model list to judge against'; Pins = @(& $pinPin 'gpt-6.2-astra'); Catalog = $null; Want = 'warn'; Has = @('not checked') }
+        [pscustomobject]@{ Label = 'no pins at all'; Pins = @(); Catalog = $pinCatalog; Want = 'ok' }
+    )
+    foreach ($c in $pinCases) {
+        $v = Get-PinnedModelVerdict -Pins $c.Pins -Catalog $c.Catalog -CachePath 'C:\fixture\models_cache.json'
+        $shapeOk = if ($c.Want -eq 'ok') { $v.Ok -eq $true } else { $v.Ok -eq $false -and $v.Warn -eq $true }
+        $hasAll  = $true
+        if ($c.PSObject.Properties['Has']) {
+            foreach ($h in $c.Has) { if ($v.Detail -notlike ('*' + $h + '*')) { $hasAll = $false } }
+        }
+        if ($shapeOk -and $hasAll) {
+            Write-Host ("  [ OK ] pin verdict: {0} -> {1}" -f $c.Label, $c.Want) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] pin verdict: {0}: expected {1}" -f $c.Label, $c.Want) -ForegroundColor Red
+            Write-Host ("         {0}" -f $v.Detail) -ForegroundColor DarkGray
+        }
+    }
+}
+
+# (c) The installer end to end, in a temp CODEX_HOME. It resolves the Codex CLI at startup
+# (only -Deep uses it), so a host without one cannot run this part.
+$pinCliOk = $false
+try { $null = & (Join-Path $PSScriptRoot 'Resolve-CodexCli.ps1') -Quiet; $pinCliOk = $true } catch { $pinCliOk = $false }
+if ($null -eq $powershellExe) {
+    Write-Host '  [SKIP] installer end to end: powershell.exe did not resolve' -ForegroundColor Yellow
+    $skips += 'the installer end-to-end pin/allowlist test (powershell.exe did not resolve)'
+} elseif (-not $pinCliOk) {
+    Write-Host '  [SKIP] installer end to end: no Codex CLI resolves on this host' -ForegroundColor Yellow
+    $skips += 'the installer end-to-end pin/allowlist test (no Codex CLI)'
+} else {
+    $pinHome = Join-Path ([System.IO.Path]::GetTempPath()) ('wp-pin-test-' + [guid]::NewGuid().ToString('N'))
+    $pinPrevHome = $env:CODEX_HOME
+    try {
+        New-Item -ItemType Directory -Path $pinHome -Force | Out-Null
+        $pinBase = Join-Path $pinHome 'config.toml'
+        $pinBaseText = "model = `"gpt-6-astra`"`r`nmodel_reasoning_effort = `"medium`"`r`n`r`n[features]`r`nfoo = true`r`n"
+        [System.IO.File]::WriteAllText($pinBase, $pinBaseText, (New-Object System.Text.UTF8Encoding($false)))
+        $pinBefore = [System.IO.File]::ReadAllBytes($pinBase)
+
+        # Per-process override: the child inherits it, and it is restored in finally.
+        $env:CODEX_HOME = $pinHome
+        $pinGh = Join-Path $pinHome 'gh-reviewer'
+        $pinOut = & $powershellExe.Source -NoProfile -ExecutionPolicy Bypass -File $pinInstaller -GhReviewerDir $pinGh 2>&1 | Out-String
+        $pinCode = $LASTEXITCODE
+        $pinAfter = [System.IO.File]::ReadAllBytes($pinBase)
+
+        $pinUnchanged = ($pinBefore.Length -eq $pinAfter.Length) -and -not (Compare-Object $pinBefore $pinAfter -SyncWindow 0)
+        if ($pinUnchanged) {
+            Write-Host '  [ OK ] installer leaves a base config.toml hand pin byte-for-byte unchanged' -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host '  [FAIL] installer modified the base config.toml' -ForegroundColor Red
+        }
+        if ($pinOut -match '\[NOTE\].*gpt-6-astra' -and $pinOut -match 'Recommendation: remove') {
+            Write-Host '  [ OK ] installer prints the remove-the-pin recommendation' -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host '  [FAIL] installer did not print the base-pin recommendation' -ForegroundColor Red
+        }
+        if ($pinCode -eq 0 -and $pinOut -match 'All profiles valid') {
+            Write-Host '  [ OK ] the shipped profiles install and validate (review_model accepted)' -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] installing the shipped profiles exited {0}" -f $pinCode) -ForegroundColor Red
+            Write-Host ("         {0}" -f (($pinOut -split "`r?`n" | Where-Object { $_ -match 'FAIL|unknown|not one of' }) -join ' | ')) -ForegroundColor DarkGray
+        }
+
+        # The validator end to end: rewrite the INSTALLED review profile's effort, -Validate.
+        $pinInstalled = Join-Path $pinHome 'review.config.toml'
+        $pinOrig = [System.IO.File]::ReadAllText($pinInstalled)
+        foreach ($pinEff in @(@('xhigh', 0), @('ultra', 0), @('minimal', 1))) {
+            $pinEdited = [regex]::Replace($pinOrig, '(?m)^model_reasoning_effort\s*=.*$', ('model_reasoning_effort = "{0}"' -f $pinEff[0]))
+            [System.IO.File]::WriteAllText($pinInstalled, $pinEdited, (New-Object System.Text.UTF8Encoding($false)))
+            $null = & $powershellExe.Source -NoProfile -ExecutionPolicy Bypass -File $pinInstaller -Validate -GhReviewerDir $pinGh 2>&1 | Out-String
+            $pinVCode = $LASTEXITCODE
+            $pinVerb = if ($pinEff[1] -eq 0) { 'accepts' } else { 'rejects' }
+            if (($pinEff[1] -eq 0 -and $pinVCode -eq 0) -or ($pinEff[1] -ne 0 -and $pinVCode -ne 0)) {
+                Write-Host ("  [ OK ] validator {0} model_reasoning_effort = {1}" -f $pinVerb, $pinEff[0]) -ForegroundColor Green
+            } else {
+                $failed++
+                Write-Host ("  [FAIL] validator should {0} model_reasoning_effort = {1} (exit {2})" -f $pinVerb.TrimEnd('s'), $pinEff[0], $pinVCode) -ForegroundColor Red
+            }
+        }
+    } finally {
+        $env:CODEX_HOME = $pinPrevHome
+        Remove-Item -LiteralPath $pinHome -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host ''
 if ($failed -gt 0) {
     Write-Host ("{0} check(s) failed." -f $failed) -ForegroundColor Red
@@ -770,6 +986,7 @@ if ($guardsRun -gt 0) {
 if ($shimRan) { $claims += 'the shim propagates exit codes' }
 $claims += 'the recitation validator discriminates'
 $claims += 'the toolchain verdict discriminates'
+$claims += 'the model-pin verdict and effort allowlist hold'
 if ($skips.Count -eq 0) {
     Write-Host (($claims -join '; ') + '.') -ForegroundColor Green
 } else {
