@@ -16,7 +16,7 @@ operator's half.
 | `gate-notion-identity.sh` | `PreToolUse` — refuses a Notion **write** until the session is recorded as Main |
 | `gate-github-identity.sh` | `PreToolUse` — refuses a state-changing `gh` call or `git push` under the wrong identity (ruling C-15.4), **both signs**: see `WP_HOOK_GH_ROLE` below |
 | `session-preflight.sh` | `SessionStart` — publishes the session id, prunes stale state, states what is owed. Never refuses. Its GitHub line follows the session's role: see *The preflight's GitHub line* below |
-| `record-notion-identity-hook.sh` | `PostToolUse` on `^mcp__notion__notion-fetch$` — on a fetch of `self`, records the identity from the real tool response; opens the Notion gate with no agent-run command (#96). Never blocks |
+| `record-notion-identity-hook.sh` | `PostToolUse` on `^mcp__.+__notion-fetch$` — on a fetch of `self`, records the identity from the real tool response; opens the Notion gate with no agent-run command (#96). Never blocks |
 | `record-notion-identity.sh` | not a hook: the same record made by hand — the Codex path and manual recovery |
 | `lib/wp-hook-lib.sh` | shared helpers — JSON scanner, decisions, state, shell-text matching |
 | `adapters/claude/settings.hooks.{windows,macos}.json` | the `hooks` stanzas to merge into `~/.claude/settings.json` |
@@ -87,6 +87,15 @@ recorded.
 **On Claude Code, just fetch `self`.** The `PostToolUse` hook `record-notion-identity-hook.sh`
 reads the fetch's real response and records it for the session, and tells the session what it
 recorded. Nothing else to run (#96).
+
+**Whatever server name Notion is loaded under.** The adapters' matchers are
+`^mcp__(notion__|.+__notion-)` for the gate and `^mcp__.+__notion-fetch$` for the recorder, so
+they key on the `notion-*` tool name and not the server name (#101). The same connector arrives
+as `mcp__notion__…` (a local server), `mcp__claude_ai_Notion__…` (the claude.ai connector, as on
+STEV) or `mcp__<uuid>__…` (the desktop app), and Claude Code filters on the matcher before it
+runs a script: a matcher that missed one of those switched both hooks off for it, so Notion
+writes went ungated and fetching `self` recorded nothing. After pulling a change to the
+matchers, re-merge the adapter into `~/.claude/settings.json`.
 
 **On Codex, or as a fallback,** record it by hand. The `SessionStart` hook prints the session id
 and this instruction:

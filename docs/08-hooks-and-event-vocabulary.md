@@ -101,7 +101,7 @@ Where they differ, and it matters:
 |---|---|---|
 | Declared in | `~/.claude/settings.json`, `hooks` key | `~/.codex/hooks.json`, **or** `[hooks]` in `~/.codex/config.toml`; same pair again in a repo's `.codex/`. Both in one layer loads both and warns |
 | Layering | one file | every layer that matches **runs**; a nearer layer does not replace a further one |
-| Selects tools by | `matcher` — a **regex on the tool name** (`^mcp__notion__`) | the same: `matcher`, a regex on the tool name (`"^Bash$"`, `"mcp__filesystem__.*"`). On `SessionStart` it matches the start source, on `PreCompact` the trigger, and on `Stop` it is ignored |
+| Selects tools by | `matcher` — a **regex on the tool name** (`^(Bash\|PowerShell)$`) | the same: `matcher`, a regex on the tool name (`"^Bash$"`, `"mcp__filesystem__.*"`). On `SessionStart` it matches the start source, on `PreCompact` the trigger, and on `Stop` it is ignored |
 | Change control | edit the file; it takes effect on the next session | a persisted **`trusted_hash`**: an edited hook stops running until re-trusted — a real safety property and a real footgun in automation (§7) |
 | Refusal | **`exit 2`** blocks and feeds stderr back to the model. Any other non-zero is a *non-blocking* error: **the tool call proceeds** and only the user sees stderr | **the same.** The binary's own error strings say so: *"PreToolUse hook exited with code 2 but did not write a blocking reason to stderr"*. A structured `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":…}}` on stdout is the alternative, not the requirement |
 | `SessionStart` stdout | added to the session's context | the same, via `hookSpecificOutput.additionalContext`; oversized output spills to a file |
@@ -149,11 +149,32 @@ name the one experiment that settles it** — the first real session with the ho
 | Script | Event | Matcher (Claude) | Decides |
 |---|---|---|---|
 | [`guard-branch.sh`](../hooks/guard-branch.sh) | `PreToolUse` | `^(Bash\|PowerShell)$` | refuses `git commit` / `git push` targeting `main` or `develop` |
-| [`gate-notion-identity.sh`](../hooks/gate-notion-identity.sh) | `PreToolUse` | `^mcp__notion__` | refuses a Notion **write** until the session's identity is recorded as Main |
+| [`gate-notion-identity.sh`](../hooks/gate-notion-identity.sh) | `PreToolUse` | `^mcp__(notion__\|.+__notion-)` | refuses a Notion **write** until the session's identity is recorded as Main |
 | [`gate-github-identity.sh`](../hooks/gate-github-identity.sh) | `PreToolUse` | `^(Bash\|PowerShell)$` | refuses a state-changing `gh` call or `git push` under the wrong identity (C-15.4) |
 | [`session-preflight.sh`](../hooks/session-preflight.sh) | `SessionStart` | — | publishes the session id, prunes stale state, states what is still owed, including the GitHub rule for the session's role. Never refuses |
-| [`record-notion-identity-hook.sh`](../hooks/record-notion-identity-hook.sh) | `PostToolUse` | `^mcp__notion__notion-fetch$` | on a fetch of `self` only, records the identity from the real `tool_response`, the result that opens the Notion gate (#96). Never blocks the fetch |
+| [`record-notion-identity-hook.sh`](../hooks/record-notion-identity-hook.sh) | `PostToolUse` | `^mcp__.+__notion-fetch$` | on a fetch of `self` only, records the identity from the real `tool_response`, the result that opens the Notion gate (#96). Never blocks the fetch |
 | [`record-notion-identity.sh`](../hooks/record-notion-identity.sh) | *not a hook* | — | the same record, made by hand from piped `self` output: the Codex path (no MCP `PostToolUse` there) and manual recovery |
+
+**The two Notion matchers cover every server name the connector arrives under (#101).** Claude
+Code names an MCP tool `mcp__<server>__<tool>`, and the server segment depends on how the box
+reaches Notion: `notion` for a locally configured server, `claude_ai_Notion` for the claude.ai
+Notion connector (STEV), and an auto-generated id, `mcp__<uuid>__notion-*`, for the same
+connector inside the Claude desktop app (AKASHA loads it that way beside the local `notion`
+one). The host applies the adapter's matcher **before** it runs a script, so a matcher that
+misses a server name switches the gate off for that server, however loosely the script itself
+matches (`*notion*` in the gate, `*notion*fetch*` in the recorder). Until #101 the matchers were
+`^mcp__notion__` and `^mcp__notion__notion-fetch$`, and on STEV neither hook ever ran: Notion
+writes were not gated at all. So the matchers key on the **tool** name, which is stable, not on
+the server name, which is not:
+
+- the gate, `^mcp__(notion__|.+__notion-)`: any `notion-*` tool under any server, **plus**
+  everything on a server named `notion`, so it is a strict superset of the old matcher and a
+  local server whose tools are not `notion-`-prefixed stays gated;
+- the recorder, `^mcp__.+__notion-fetch$`: `notion-fetch` under any server, and nothing else.
+
+`run-dry-tests.sh` applies each adapter's matchers as regexes to the three server-name forms and
+to names that must not match (`Bash`, `mcp__github__create_issue`, other MCP tools,
+`notion-fetch-something`), and sends connector-named events through the gate and the recorder.
 
 ## 5. What each gate can and cannot know
 

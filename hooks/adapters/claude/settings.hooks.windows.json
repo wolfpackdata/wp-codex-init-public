@@ -29,7 +29,7 @@
         ]
       },
       {
-        "matcher": "^mcp__notion__",
+        "matcher": "^mcp__(notion__|.+__notion-)",
         "hooks": [
           {
             "type": "command",
@@ -41,7 +41,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^mcp__notion__notion-fetch$",
+        "matcher": "^mcp__.+__notion-fetch$",
         "hooks": [
           {
             "type": "command",

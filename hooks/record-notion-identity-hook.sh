@@ -2,7 +2,8 @@
 # record-notion-identity-hook.sh — PostToolUse: record the Notion identity preflight from the
 # real `self` tool response, so no agent-run shell command is needed to open the Notion gate.
 #
-# Bound to PostToolUse with matcher ^mcp__notion__notion-fetch$ (Claude adapters).
+# Bound to PostToolUse with matcher ^mcp__.+__notion-fetch$ (Claude adapters), so a fetch
+# through any Notion server name -- local `notion`, the claude.ai connector, a desktop UUID -- records (#101).
 #
 # Why it exists (#96): the gate's precondition used to be a manual step — the agent piped its
 # own `self` output into record-notion-identity.sh. Auto mode's safety classifier blocks that,

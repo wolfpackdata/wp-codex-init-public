@@ -384,12 +384,106 @@ expect_says refuse "codex: unverified denial keeps the manual pipe" "then pipe t
   env WP_HOOK_HOST=codex bash "$NGATE" < "$FIX/notion-write.json"
 
 for f in "$HOOKS/adapters/claude/settings.hooks.windows.json" "$HOOKS/adapters/claude/settings.hooks.macos.json"; do
-  if grep -qF '"PostToolUse"' "$f" && grep -qF '"matcher": "^mcp__notion__notion-fetch$"' "$f" \
+  if grep -qF '"PostToolUse"' "$f" && grep -qF '"matcher": "^mcp__.+__notion-fetch$"' "$f" \
      && grep -qF 'record-notion-identity-hook.sh' "$f"; then
     pass=$((pass + 1)); printf 'PASS  %-58s\n' "$(basename "$f") wires the PostToolUse recorder"
   else
     fail=$((fail + 1)); printf 'FAIL  %-58s\n' "$(basename "$f") wires the PostToolUse recorder"
   fi
+done
+rm -f "$NOTION_STATE"
+
+# --------------------------------------------------------- notion matchers, every server name
+
+section "Notion matchers cover every server name (#101)"
+
+# Claude Code filters on the adapter's matcher BEFORE it runs a script, so a matcher that misses
+# a server name switches the gate off for that server, however loosely the script itself matches.
+# The same connector arrives as mcp__notion__ (local server), mcp__claude_ai_Notion__ (claude.ai
+# connector, STEV) and mcp__<uuid>__ (desktop app). Each matcher is applied as a regex to the
+# tool name, the way the host applies it (an unanchored search; the anchors are in the pattern).
+UUID_SRV="81ef6085-8540-42a3-9e43-6e106a460e73"
+
+# adapter_matcher FILE SCRIPT — the matcher of the stanza whose command runs SCRIPT. The matcher
+# line precedes its commands, so the last matcher seen before SCRIPT is the one that binds it.
+adapter_matcher() {
+  awk -v s="$2" '
+    /"matcher":/ { m = $0; sub(/^[^:]*:[ \t]*"/, "", m); sub(/",?[ \t\r]*$/, "", m) }
+    index($0, s) && m != "" { print m; exit }' "$1" | sed 's/\\\\/\\/g'
+}
+
+# matcher_case FILE-LABEL RE WANT(match|nomatch) TOOL
+matcher_case() {
+  local label="$1" re="$2" want="$3" tool="$4" got=nomatch
+  printf '%s\n' "$tool" | grep -qE -- "$re" && got=match
+  if [ "$got" = "$want" ]; then
+    pass=$((pass + 1)); printf 'PASS  %-58s %s\n' "$label: $want $tool" "/$re/"
+  else
+    fail=$((fail + 1)); printf 'FAIL  %-58s %s got=%s\n' "$label: $want $tool" "/$re/" "$got"
+  fi
+}
+
+for f in "$HOOKS/adapters/claude/settings.hooks.windows.json" "$HOOKS/adapters/claude/settings.hooks.macos.json"; do
+  label="$(basename "$f" .json | sed 's/^settings\.hooks\.//')"
+  gate_re="$(adapter_matcher "$f" gate-notion-identity.sh)"
+  rec_re="$(adapter_matcher "$f" record-notion-identity-hook.sh)"
+  if [ -z "$gate_re" ] || [ -z "$rec_re" ]; then
+    fail=$((fail + 1)); printf 'FAIL  %-58s gate=[%s] recorder=[%s]\n' "$label: both Notion matchers found" "$gate_re" "$rec_re"
+    continue
+  fi
+  for t in mcp__notion__notion-create-pages mcp__claude_ai_Notion__notion-create-pages \
+           "mcp__${UUID_SRV}__notion-create-pages" mcp__claude_ai_Notion__notion-update-page \
+           "mcp__${UUID_SRV}__notion-fetch" mcp__notion__API-post-page; do
+    matcher_case "$label gate" "$gate_re" match "$t"
+  done
+  for t in Bash PowerShell mcp__github__create_issue mcp__slack__slack_send_message \
+           "mcp__${UUID_SRV}__create_event" notion-create-pages; do
+    matcher_case "$label gate" "$gate_re" nomatch "$t"
+  done
+  for t in mcp__notion__notion-fetch mcp__claude_ai_Notion__notion-fetch "mcp__${UUID_SRV}__notion-fetch"; do
+    matcher_case "$label recorder" "$rec_re" match "$t"
+  done
+  for t in mcp__notion__notion-fetch-something mcp__claude_ai_Notion__notion-fetch-something \
+           mcp__notion__notion-create-pages mcp__claude_ai_Notion__notion-search \
+           "mcp__${UUID_SRV}__notion-update-page" Bash; do
+    matcher_case "$label recorder" "$rec_re" nomatch "$t"
+  done
+done
+
+# Connector-named events through the scripts: each behaves as for mcp__notion__*.
+# ev_notion_pre TOOL — a Claude PreToolUse event for a Notion tool under any server name.
+ev_notion_pre() {
+  printf '{"session_id":"%s","transcript_path":"/tmp/dry.jsonl","cwd":"/c/wp/wp-codex-init","hook_event_name":"PreToolUse","tool_name":"%s","tool_input":{"page_id":"3cac70e5c7b4819ba679fdabcce0d997"}}\n' \
+    "$SESSION" "$1"
+}
+# ev_notion_post TOOL ID RESPONSE_RAW — a Claude PostToolUse fetch event under any server name.
+ev_notion_post() {
+  printf '{"session_id":"%s","transcript_path":"/tmp/dry.jsonl","cwd":"/c/wp/wp-codex-init","hook_event_name":"PostToolUse","tool_name":"%s","tool_input":{"id":"%s"},"tool_response":%s}\n' \
+    "$SESSION" "$1" "$2" "$3"
+}
+
+for srv in claude_ai_Notion "$UUID_SRV"; do
+  short="$srv"; [ "$srv" = "$UUID_SRV" ] && short="<uuid>"
+  rm -f "$NOTION_STATE"
+  expect refuse "mcp__${short}__ write, identity never verified" \
+    bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__notion-create-pages")"
+  expect allow  "mcp__${short}__ fetch (a read), unverified" \
+    bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__notion-fetch")"
+  for r in notion-search notion-get-comments notion-query-data-sources notion-get-users; do
+    expect allow "mcp__${short}__$r (a read), unverified" \
+      bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__$r")"
+  done
+  expect refuse "mcp__${short}__ update-page, identity never verified" \
+    bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__notion-update-page")"
+  posthook "mcp__${short}__ fetch self as Main records Main" "$MAIN_ID" "verified" -- \
+    "$(ev_notion_post "mcp__${srv}__notion-fetch" self "$(blocks "$SELF_MAIN_TEXT")")"
+  expect allow  "mcp__${short}__ write after the hook recorded Main" \
+    bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__notion-create-pages")"
+  rm -f "$NOTION_STATE"
+  posthook "mcp__${short}__ fetch self as non-Main records it" "ryan@wolfstrategyllc.com" "NOT Main" -- \
+    "$(ev_notion_post "mcp__${srv}__notion-fetch" self "$(blocks "$SELF_RYAN_TEXT")")"
+  expect refuse "mcp__${short}__ write after a non-Main record" \
+    bash "$NGATE" <<< "$(ev_notion_pre "mcp__${srv}__notion-create-pages")"
 done
 rm -f "$NOTION_STATE"
 
