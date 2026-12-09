@@ -480,7 +480,10 @@ if ($null -eq $powershellExe) {
 #
 #   fail      -> the child's non-zero code arrives intact
 #   success   -> 0 still means 0 (a shim that always returns non-zero is not a fix)
-#   not-found -> 9009, the shim's own code, when no build directory contains the exe
+#   not-found -> 9009, the shim's own code, when no source yields a CLI
+#
+# Two more cases prove the shim's resolution ORDER (#106): the standalone CLI beats
+# CODEX_CLI_PATH, and CODEX_CLI_PATH is used when there is no standalone CLI.
 #
 # Nothing is installed and the real shim is never read or written: the rendered text goes to
 # a temp directory that is removed on the way out.
@@ -507,36 +510,44 @@ if (-not (Test-Path -LiteralPath $shimSrc)) {
         Write-Host '         The shim text moved or was renamed, and this test now guards nothing.' -ForegroundColor DarkGray
     } else {
         $shimTmp = Join-Path $env:TEMP ('shim-exit-' + [guid]::NewGuid().ToString('N'))
+        # The shim's step 2 reads CODEX_CLI_PATH; each case sets it for the child and this
+        # restores the caller's value on the way out.
+        $shimPrevCli = $env:CODEX_CLI_PATH
         try {
-            $fakeBin   = Join-Path $shimTmp 'bin'
-            $fakeBuild = Join-Path $fakeBin '0000-build'
-            New-Item -ItemType Directory -Path $fakeBuild -Force | Out-Null
+            New-Item -ItemType Directory -Path $shimTmp -Force | Out-Null
 
-            # The stand-in child. A .cmd, not a compiled exe, so the test needs no toolchain;
-            # cmd.exe propagates a .cmd child's code the same way it would an .exe.
-            $childName  = 'wp-exit-probe.cmd'
+            # The stand-in children. A .cmd, not a compiled exe, so the test needs no toolchain;
+            # cmd.exe propagates a .cmd child's code the same way it would an .exe. The
+            # "standalone" one exits 0 / 7 on request; the CODEX_CLI_PATH one always exits 3, so
+            # a 3 can only mean the shim skipped step 1.
+            $childPath  = Join-Path $shimTmp 'wp-exit-probe.cmd'
             $childLines = @(
                 '@echo off',
                 'if "%1"=="ok" exit /b 0',
                 'echo stand-in child failing on purpose 1>&2',
                 'exit /b 7'
             )
-            [System.IO.File]::WriteAllText(
-                (Join-Path $fakeBuild $childName),
-                (($childLines -join "`r`n") + "`r`n"),
-                [System.Text.Encoding]::ASCII)
+            [System.IO.File]::WriteAllText($childPath, (($childLines -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
+            $envChild = Join-Path $shimTmp 'wp-env-probe.cmd'
+            [System.IO.File]::WriteAllText($envChild, "@echo off`r`nexit /b 3`r`n", [System.Text.Encoding]::ASCII)
+            $absentPath = Join-Path $shimTmp 'wp-absent.cmd'
 
             . ([scriptblock]::Create($bodyFn.Extent.Text))
             $shimRan = $true
 
+            # The package name is RFC-2606-style reserved nonsense, so step 3 can never find a real
+            # app on the host running this lint -- MENTAT has one, and it would answer.
             $cases = @(
-                [pscustomobject]@{ Label = 'a failing child'; Exe = $childName; Args = @('fail'); Want = 7 }
-                [pscustomobject]@{ Label = 'a succeeding child'; Exe = $childName; Args = @('ok'); Want = 0 }
-                [pscustomobject]@{ Label = 'no build contains the exe'; Exe = 'wp-absent.cmd'; Args = @(); Want = 9009 }
+                [pscustomobject]@{ Label = 'a failing child'; Exe = $childPath; Env = ''; Args = @('fail'); Want = 7 }
+                [pscustomobject]@{ Label = 'a succeeding child'; Exe = $childPath; Env = ''; Args = @('ok'); Want = 0 }
+                [pscustomobject]@{ Label = 'the standalone CLI ahead of CODEX_CLI_PATH (order)'; Exe = $childPath; Env = $envChild; Args = @('ok'); Want = 0 }
+                [pscustomobject]@{ Label = 'CODEX_CLI_PATH when no standalone CLI exists (order)'; Exe = $absentPath; Env = $envChild; Args = @('ok'); Want = 3 }
+                [pscustomobject]@{ Label = 'no CLI from any source'; Exe = $absentPath; Env = ''; Args = @(); Want = 9009 }
             )
 
             foreach ($c in $cases) {
-                $shimText = New-ShimBody -Exe $c.Exe -BinRoot $fakeBin
+                $env:CODEX_CLI_PATH = $c.Env
+                $shimText = New-ShimBody -Standalone $c.Exe -AppPackageName 'WP.Invalid.NoSuchPackage'
                 $shimPath = Join-Path $shimTmp ('probe-' + [guid]::NewGuid().ToString('N') + '.cmd')
                 [System.IO.File]::WriteAllText($shimPath, ($shimText -replace "`r?`n", "`r`n"), [System.Text.Encoding]::ASCII)
 
@@ -564,6 +575,7 @@ if (-not (Test-Path -LiteralPath $shimSrc)) {
                 }
             }
         } finally {
+            $env:CODEX_CLI_PATH = $shimPrevCli
             Remove-Item -LiteralPath $shimTmp -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
@@ -967,6 +979,167 @@ if ($null -eq $powershellExe) {
     }
 }
 
+# --- THE EIGHTH CHECK: one Codex CLI per box (#106, absorbing #78) ------------------
+# Four pieces, each proved with fixtures and temp directories rather than on this box, where
+# one run shows one state:
+#   (a) Resolve-CodexCli.ps1's ORDER -- the real script, run with its test seams pointed at a
+#       temp dir and a package name that cannot exist, CODEX_CLI_PATH set for this process only;
+#   (b) Verify's version verdict -- pre-release FAILS whatever its number, below-minimum FAILS,
+#       stable at or above passes; fed the strings measured on MENTAT on 2026-12-09;
+#   (c) Verify's PATH verdict -- WARNS naming every entry when a second install or a shim
+#       resolving a different build is on PATH, passes shim + standalone running one build;
+#   (d) the shim installer puts its directory FIRST on PATH, moving it if present, idempotently.
+Write-Host ''
+Write-Host 'One Codex CLI per box (#106)' -ForegroundColor Cyan
+Write-Host '----------------------------'
+
+# (a) The resolver's order.
+$oneTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('wp-one-cli-' + [guid]::NewGuid().ToString('N'))
+$onePrevCli = $env:CODEX_CLI_PATH
+try {
+    New-Item -ItemType Directory -Path $oneTmp -Force | Out-Null
+    $oneStandalone = Join-Path $oneTmp 'npm\codex.cmd'
+    $oneApp        = Join-Path $oneTmp 'app\codex.exe'
+    foreach ($f in @($oneStandalone, $oneApp)) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force | Out-Null
+        [System.IO.File]::WriteAllText($f, "@echo off`r`n", [System.Text.Encoding]::ASCII)
+    }
+    $oneResolver = Join-Path $PSScriptRoot 'Resolve-CodexCli.ps1'
+    $oneCases = @(
+        [pscustomobject]@{ Label = 'the standalone CLI wins over CODEX_CLI_PATH'; Standalone = $oneStandalone; Env = $oneApp; Want = $oneStandalone }
+        [pscustomobject]@{ Label = 'CODEX_CLI_PATH when there is no standalone CLI'; Standalone = (Join-Path $oneTmp 'none\codex.cmd'); Env = $oneApp; Want = $oneApp }
+        [pscustomobject]@{ Label = 'a CODEX_CLI_PATH that does not exist is skipped'; Standalone = (Join-Path $oneTmp 'none\codex.cmd'); Env = (Join-Path $oneTmp 'gone.exe'); Want = 'THROW' }
+        [pscustomobject]@{ Label = 'no source at all throws'; Standalone = (Join-Path $oneTmp 'none\codex.cmd'); Env = ''; Want = 'THROW' }
+    )
+    foreach ($c in $oneCases) {
+        $env:CODEX_CLI_PATH = $c.Env
+        $got = $null
+        try {
+            $got = @(& $oneResolver -Quiet -StandalonePath $c.Standalone -AppPackageName 'WP.Invalid.NoSuchPackage')
+            $gotText = $got -join ' | '
+        } catch { $gotText = 'THROW' }
+        if ($gotText -eq $c.Want -and ($c.Want -eq 'THROW' -or $got.Count -eq 1)) {
+            Write-Host ("  [ OK ] resolver: {0}" -f $c.Label) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] resolver: {0}: expected '{1}', got '{2}'" -f $c.Label, $c.Want, $gotText) -ForegroundColor Red
+        }
+    }
+} finally {
+    $env:CODEX_CLI_PATH = $onePrevCli
+    Remove-Item -LiteralPath $oneTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# (b) and (c): Verify's verdicts, lifted by AST.
+$oneVerifyFns = @{}
+foreach ($fnName in @('Get-CodexVersionVerdict', 'Get-CodexPathVerdict')) {
+    $oneVerifyFns[$fnName] = $pinVerifyAst.FindAll({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName
+    }.GetNewClosure(), $true) | Select-Object -First 1
+}
+if ($null -eq $oneVerifyFns['Get-CodexVersionVerdict'] -or $null -eq $oneVerifyFns['Get-CodexPathVerdict']) {
+    $failed++
+    Write-Host '  [FAIL] Get-CodexVersionVerdict / Get-CodexPathVerdict missing from Verify-CodexSetup.ps1' -ForegroundColor Red
+} else {
+    . ([scriptblock]::Create($oneVerifyFns['Get-CodexVersionVerdict'].Extent.Text))
+    . ([scriptblock]::Create($oneVerifyFns['Get-CodexPathVerdict'].Extent.Text))
+
+    $verCases = @(
+        [pscustomobject]@{ Label = 'stable at the minimum (0.175.0)';                  Text = 'codex-cli 0.175.0';          Min = '0.175.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = 'stable above the minimum (0.176.2)';               Text = 'codex-cli 0.176.2';          Min = '0.175.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = "the shim's stale alpha measured on MENTAT";        Text = 'codex-cli 0.167.0-alpha.3.2'; Min = '0.175.0'; Want = 'fail'; Has = 'PRE-RELEASE' }
+        [pscustomobject]@{ Label = "the app's bundled alpha measured on MENTAT";       Text = 'codex-cli 0.174.0-alpha.17'; Min = '0.175.0'; Want = 'fail'; Has = 'PRE-RELEASE' }
+        [pscustomobject]@{ Label = 'a pre-release numbered ABOVE the minimum';         Text = 'codex-cli 0.177.0-alpha.2';  Min = '0.175.0'; Want = 'fail'; Has = 'PRE-RELEASE' }
+        [pscustomobject]@{ Label = "npm's stable 0.154.0 measured on MENTAT (below)";  Text = 'codex-cli 0.154.0';          Min = '0.175.0'; Want = 'fail'; Has = 'below the recorded minimum 0.175.0' }
+        [pscustomobject]@{ Label = 'the same build against a lower minimum';           Text = 'codex-cli 0.154.0';          Min = '0.150.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = 'numeric, not string, comparison (0.1000.0 > 0.175.0)'; Text = 'codex-cli 0.1000.0';     Min = '0.175.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = 'no version at all';                                Text = '';                           Min = '0.175.0'; Want = 'fail'; Has = 'Could not read' }
+    )
+    foreach ($c in $verCases) {
+        $v = Get-CodexVersionVerdict -VersionText $c.Text -Path 'C:\fixture\codex.cmd' -Minimum $c.Min
+        $shapeOk = if ($c.Want -eq 'ok') { $v.Ok -eq $true } else { $v.Ok -eq $false -and -not $v.Warn }
+        $hasOk   = (-not $c.PSObject.Properties['Has']) -or ($v.Detail -like ('*' + $c.Has + '*'))
+        if ($shapeOk -and $hasOk) {
+            Write-Host ("  [ OK ] version verdict: {0} -> {1}" -f $c.Label, $c.Want) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] version verdict: {0}: expected {1}" -f $c.Label, $c.Want) -ForegroundColor Red
+            Write-Host ("         {0}" -f $v.Detail) -ForegroundColor DarkGray
+        }
+    }
+
+    $oneShim = 'C:\Users\fixture\AppData\Local\Wolfpack\bin'
+    $oneNpm  = 'C:\Users\fixture\AppData\Roaming\npm\codex.cmd'
+    $oneE    = { param($p, $v) [pscustomobject]@{ Path = $p; Version = $v } }
+    $pathCases = @(
+        [pscustomobject]@{ Label = 'MENTAT on 2026-12-09: an old shim on the stale alpha, npm on 0.154.0'
+            Entries = @((& $oneE "$oneShim\codex.cmd" 'codex-cli 0.167.0-alpha.3.2'), (& $oneE $oneNpm 'codex-cli 0.154.0'))
+            Resolved = $oneNpm; Version = 'codex-cli 0.154.0'; Want = 'warn'
+            Has = @("$oneShim\codex.cmd", $oneNpm, 'DIFFERENT BUILD') }
+        [pscustomobject]@{ Label = 'the target state: the shim and npm running one stable build'
+            Entries = @((& $oneE "$oneShim\codex.cmd" 'codex-cli 0.175.0'), (& $oneE $oneNpm 'codex-cli 0.175.0'))
+            Resolved = $oneNpm; Version = 'codex-cli 0.175.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = 'a second install (a bun global) running the SAME version'
+            Entries = @((& $oneE "$oneShim\codex.cmd" 'codex-cli 0.175.0'), (& $oneE $oneNpm 'codex-cli 0.175.0'), (& $oneE 'C:\Users\fixture\.bun\bin\codex.exe' 'codex-cli 0.175.0'))
+            Resolved = $oneNpm; Version = 'codex-cli 0.175.0'; Want = 'warn'
+            Has = @("$oneShim\codex.cmd", $oneNpm, 'C:\Users\fixture\.bun\bin\codex.exe', 'SECOND INSTALL') }
+        [pscustomobject]@{ Label = 'the app fallback resolved, only the shim on PATH'
+            Entries = @((& $oneE "$oneShim\codex.cmd" 'codex-cli 0.176.0'))
+            Resolved = 'C:\Program Files\WindowsApps\OpenAI.Codex_1_x64__x\app\resources\codex.exe'; Version = 'codex-cli 0.176.0'; Want = 'ok' }
+        [pscustomobject]@{ Label = 'no codex on PATH at all'
+            Entries = @(); Resolved = $oneNpm; Version = 'codex-cli 0.175.0'; Want = 'warn'; Has = @('on PATH. Scripts resolve') }
+    )
+    foreach ($c in $pathCases) {
+        $v = Get-CodexPathVerdict -Entries $c.Entries -ResolvedPath $c.Resolved -ResolvedVersion $c.Version -ShimDir $oneShim
+        $shapeOk = if ($c.Want -eq 'ok') { $v.Ok -eq $true } else { $v.Ok -eq $false -and $v.Warn -eq $true }
+        $hasAll  = $true
+        if ($c.PSObject.Properties['Has']) {
+            foreach ($h in $c.Has) { if ($v.Detail -notlike ('*' + [System.Management.Automation.WildcardPattern]::Escape($h) + '*')) { $hasAll = $false } }
+        }
+        if ($shapeOk -and $hasAll) {
+            Write-Host ("  [ OK ] PATH verdict: {0} -> {1}" -f $c.Label, $c.Want) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] PATH verdict: {0}: expected {1}" -f $c.Label, $c.Want) -ForegroundColor Red
+            Write-Host ("         {0}" -f $v.Detail) -ForegroundColor DarkGray
+        }
+    }
+}
+
+# (d) The installer's PATH ordering, lifted by AST -- the installer itself is never run, so the
+# real user PATH is never read or written here.
+$onePathFn = $null
+if ($null -ne $shimAst) {
+    $onePathFn = $shimAst.FindAll({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PathWithShimFirst'
+    }, $true) | Select-Object -First 1
+}
+if ($null -eq $onePathFn) {
+    $failed++
+    Write-Host '  [FAIL] no function named Get-PathWithShimFirst in Install-CodexShims.ps1' -ForegroundColor Red
+} else {
+    . ([scriptblock]::Create($onePathFn.Extent.Text))
+    $s = 'C:\Users\fixture\AppData\Local\Wolfpack\bin'
+    $n = 'C:\Users\fixture\AppData\Roaming\npm'
+    $once  = Get-PathWithShimFirst -UserPath "C:\tools;$n;$s" -Dir $s
+    $twice = Get-PathWithShimFirst -UserPath $once -Dir $s
+    $pathOrderCases = @(
+        [pscustomobject]@{ Label = 'npm ahead of the shim dir (the #78 layout): shim moved first'; Got = $once; Want = "$s;C:\tools;$n" }
+        [pscustomobject]@{ Label = 're-run is a no-op: one entry, still first'; Got = $twice; Want = "$s;C:\tools;$n" }
+        [pscustomobject]@{ Label = 'absent: prepended'; Got = (Get-PathWithShimFirst -UserPath "C:\tools;$n" -Dir $s); Want = "$s;C:\tools;$n" }
+        [pscustomobject]@{ Label = 'a trailing-backslash duplicate and empty entries collapse'; Got = (Get-PathWithShimFirst -UserPath "$n;;$s\;" -Dir $s); Want = "$s;$n" }
+        [pscustomobject]@{ Label = 'an empty user PATH'; Got = (Get-PathWithShimFirst -UserPath '' -Dir $s); Want = $s }
+    )
+    foreach ($c in $pathOrderCases) {
+        if ($c.Got -eq $c.Want) {
+            Write-Host ("  [ OK ] shim PATH order: {0}" -f $c.Label) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] shim PATH order: {0}: expected '{1}', got '{2}'" -f $c.Label, $c.Want, $c.Got) -ForegroundColor Red
+        }
+    }
+}
+
 Write-Host ''
 if ($failed -gt 0) {
     Write-Host ("{0} check(s) failed." -f $failed) -ForegroundColor Red
@@ -987,6 +1160,7 @@ if ($shimRan) { $claims += 'the shim propagates exit codes' }
 $claims += 'the recitation validator discriminates'
 $claims += 'the toolchain verdict discriminates'
 $claims += 'the model-pin verdict and effort allowlist hold'
+$claims += 'one Codex CLI resolves, in order, and Verify judges its version and PATH'
 if ($skips.Count -eq 0) {
     Write-Host (($claims -join '; ') + '.') -ForegroundColor Green
 } else {

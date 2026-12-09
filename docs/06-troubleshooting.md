@@ -153,7 +153,7 @@ Sub-second, no Codex, no network, no model turn. Run it before committing any `.
 ```
 
 **Cause.** Codex shells out to `rg.exe` from PATH. Ripgrep ships bundled inside the
-hash-versioned bin directory, which is not on PATH. Codex does not error — it silently falls
+npm package and the app package, neither of which is on PATH. Codex does not error — it silently falls
 back to a slower, less accurate search for the **whole session**.
 
 **Fix.** `.\scripts\Install-CodexShims.ps1`, then open a **new** terminal.
@@ -191,15 +191,14 @@ caller used `.Source` on the collection. This happens as soon as both `codex.cmd
 extensionless `codex` shim are on PATH — PowerShell counts both as Applications.
 
 **Fix.** Index the first match: `@(Get-Command ...)[0].Source`. Get-Command returns matches in
-PATHEXT order, so index 0 prefers the real executable over the shell shim. Fixed in
-`Resolve-CodexCli.ps1`; worth remembering for any new script that resolves a command this way.
+PATHEXT order, so index 0 prefers the real executable over the shell shim. Worth remembering for any new script that resolves a command this way.
 
 ---
 
 ## `codex` is not recognized as a command
 
-**Cause.** The CLI lives at `%LOCALAPPDATA%\OpenAI\Codex\bin\<build-hash>\codex.exe`, which is
-never added to PATH.
+**Cause.** No standalone CLI is installed (`%APPDATA%\npm\codex.cmd`), and the app's bundled CLI
+is never added to PATH. See docs/01, "One Codex CLI per box".
 
 **Fix.** `.\scripts\Install-CodexShims.ps1`, then a new terminal. If it still fails, the shell
 predates the PATH change — PATH is read at process start.

@@ -43,9 +43,9 @@ Requester it's dead, then search the Notion teamspace for the *Wolfpack Notion S
 
 - Scripts target **Windows PowerShell 5.1** — no `&&`/`||`, no ternary, no null-coalescing.
 - Every script must be **idempotent**: safe to re-run after a Codex update.
-- **Never hardcode the Codex CLI path.** It is hash-versioned
-  (`...\Codex\bin\<hash>\codex.exe`) and changes on every update. Resolve it with
-  `scripts/Resolve-CodexCli.ps1`.
+- **Never hardcode the Codex CLI path.** The app's bundled CLI sits under a versioned package
+  path that changes on every update, and a box runs one CLI chosen in a fixed order (#106).
+  Resolve it with `scripts/Resolve-CodexCli.ps1`.
 - Docs carry **rationale, not just steps** — the "why" is the deliverable here.
 
 General hard stops beyond the sections above (execute only on the local machine, never write

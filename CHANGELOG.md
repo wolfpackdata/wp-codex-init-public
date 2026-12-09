@@ -5,6 +5,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 
 ## [Unreleased]
 
+### Changed
+- **One Codex CLI per box, and Verify fails on a pre-release or below-minimum build** (#106, absorbing #78). `Resolve-CodexCli.ps1` and both `codex` shims now resolve one source in a documented order. The stable standalone CLI (`%APPDATA%\npm\codex.cmd`) comes first, then `$env:CODEX_CLI_PATH`, then the app's bundled `codex.exe` from its MSIX package. The legacy `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>` builds are no longer resolved. `Verify-CodexSetup.ps1` check 1 fails when the resolved CLI is a pre-release or below `-MinimumCodexVersion` (default `0.175.0`, the npm `latest` on 2026-12-09). It warns when another Codex CLI is on PATH, naming every entry with its version. `Install-CodexShims.ps1` puts the shim directory first on the user PATH, moving it if present. It also copies `rg.exe` from the npm package or the app package. docs/01 records the layout measured on MENTAT and the Admin's procedure for moving a box to stable.
+
 ### Fixed
 - **The review profile pins a current model** (#105). `gpt-5.6-terra` was hidden in the model cache and retires 2026-12-23. The reviewer now runs `gpt-6.2-astra` at `high`, and `review_model` is set to the same slug so `/review` matches. `Install-CodexProfiles.ps1` leaves a base `config.toml` `model` pin alone but recommends removing it. The profile validator's effort allowlist is now `low, medium, high, xhigh, max, ultra`; `minimal` is gone. `Verify-CodexSetup.ps1` warns when a pinned model is missing from the CLI's model cache or marked hidden/legacy there.
 

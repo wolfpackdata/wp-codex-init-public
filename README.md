@@ -71,8 +71,8 @@ Open a **new terminal** after the shims step — PATH is read at process start.
 
 | Script | Does |
 |---|---|
-| [`Resolve-CodexCli.ps1`](scripts/Resolve-CodexCli.ps1) | Finds `codex.exe` under its hash-versioned path. Never hardcode it. |
-| [`Install-CodexShims.ps1`](scripts/Install-CodexShims.ps1) | Stable `codex` / `rg` shims on the user PATH that survive Codex updates. |
+| [`Resolve-CodexCli.ps1`](scripts/Resolve-CodexCli.ps1) | Resolves the box's one Codex CLI: the stable npm CLI, else the app's bundled build. Never hardcode it. |
+| [`Install-CodexShims.ps1`](scripts/Install-CodexShims.ps1) | Stable `codex` / `rg` shims first on the user PATH, resolving that same one CLI. |
 | [`Install-CodexMcp.ps1`](scripts/Install-CodexMcp.ps1) | Registers the Notion MCP server by writing the TOML stanza directly — never `codex mcp add`, which always attempts OAuth. `-Login` authorizes deliberately. |
 | [`Test-Scripts.ps1`](scripts/Test-Scripts.ps1) | Parse-checks every `.ps1`, and fails any function name that shadows a built-in alias or cmdlet. Sub-second. Run it before any commit touching a script. |
 | [`Install-CodexProfiles.ps1`](scripts/Install-CodexProfiles.ps1) | Renders and validates the `review` / `research` / `write` profiles, substituting the reviewer's `GH_CONFIG_DIR`. |

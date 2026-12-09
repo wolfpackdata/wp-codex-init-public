@@ -1,27 +1,29 @@
 <#
 .SYNOPSIS
-    Put stable `codex` and `rg` shims on PATH that survive Codex updates.
+    Put stable `codex` and `rg` shims FIRST on the user PATH -- one Codex CLI per box.
 
 .DESCRIPTION
-    Two related defects in a stock Codex install on Windows:
+    Two defects this fixes:
 
-      1. The Codex CLI lives at %LOCALAPPDATA%\OpenAI\Codex\bin\<build-hash>\codex.exe
-         and is never added to PATH. Hooks, loops, and CI that shell out to `codex`
-         cannot find it -- and hardcoding the hash breaks at the next update.
+      1. A box can carry several Codex CLIs -- an npm global install, the desktop app's bundled
+         build, legacy builds under %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\ -- and `codex`
+         runs whichever one a PATH order or a directory listing happens to pick (#106, #78).
+         The shims resolve ONE CLI at call time, in the order Resolve-CodexCli.ps1 documents:
+           1. the stable standalone CLI, %APPDATA%\npm\codex.cmd (npm i -g @openai/codex);
+           2. $env:CODEX_CLI_PATH, which the Codex app sets for its own child processes;
+           3. the Codex app's bundled codex.exe (MSIX package OpenAI.Codex).
 
-      2. Codex's own file search shells out to `rg.exe` from PATH ("search provider:
-         system"). Ripgrep IS shipped inside the same hash-versioned bin directory, but
-         because that directory is not on PATH, `codex doctor` reports
-         "search command could not be verified" and Codex falls back to a slower,
-         less accurate search for the whole session.
+      2. Codex's own file search shells out to `rg.exe` from PATH ("search provider: system").
+         Ripgrep ships alongside the CLI but not on PATH, so `codex doctor` reports "search
+         command could not be verified" and Codex falls back to a slower, less accurate search
+         for the whole session. The bundled rg.exe is COPIED into the shim directory.
 
-    This script fixes both without pinning a hash: it creates a stable shim directory,
-    writes .cmd shims that resolve the newest build at call time, and adds that one
-    stable directory to the *user* PATH. After a Codex update the shims keep working
-    because they re-resolve on every invocation.
+    The shim directory goes at the FRONT of the *user* PATH, and is moved there if it is
+    already present further back (#78): appended, anything installed earlier shadowed it by
+    construction.
 
-    Idempotent: safe to run repeatedly. It rewrites the shims and adds the PATH entry
-    only if absent.
+    Idempotent: safe to run repeatedly. It rewrites the shims, refreshes rg.exe only when it
+    differs, and leaves PATH alone when the shim directory is already first.
 
 .PARAMETER ShimDir
     Where to place the shims. Defaults to %LOCALAPPDATA%\Wolfpack\bin.
@@ -32,6 +34,8 @@
 .NOTES
     Changes the *user* PATH (HKCU), never the machine PATH -- no elevation required.
     Already-open terminals keep their old PATH; open a new one to pick it up.
+    This script installs no Codex CLI and checks no version: Verify-CodexSetup.ps1 fails when
+    the resolved CLI is a pre-release or below the recorded minimum.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -40,11 +44,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$codexBinRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
-if (-not (Test-Path -LiteralPath $codexBinRoot)) {
-    throw "Codex install root not found at '$codexBinRoot'. Install the Codex desktop app first."
-}
-
 if (-not (Test-Path -LiteralPath $ShimDir)) {
     if ($PSCmdlet.ShouldProcess($ShimDir, 'Create shim directory')) {
         New-Item -ItemType Directory -Path $ShimDir -Force | Out-Null
@@ -52,45 +51,42 @@ if (-not (Test-Path -LiteralPath $ShimDir)) {
     }
 }
 
-# The .cmd shim's text, as a function of the executable name and the install root.
-#
-# Split out of New-Shim below so a test can render the EXACT shipped batch text against a
-# throwaway $BinRoot and run it. That is the only way to assert what the shim does with a
-# child's exit code without touching the shim installed on this box (#57).
-#
-# `dir /b /o-d` lists newest-first, so the first hit is the current build.
+# The .cmd shim's text. Split out of New-Shim below so a test can render the EXACT shipped batch
+# text against a throwaway standalone path and an absent package name, and run it. That is the
+# only way to assert the resolution order and what the shim does with a child's exit code
+# without touching the shim installed on this box (#57, #106).
 #
 # ON NOT WRITING `exit /b %ERRORLEVEL%`: cmd.exe expands `%VAR%` when it PARSES a
-# parenthesised block, not when it reaches the line inside it. The previous shim closed its
+# parenthesised block, not when it reaches the line inside it. An earlier shim closed its
 # `if exist (...)` block with `exit /b %ERRORLEVEL%`, so the value substituted was the
-# errorlevel from BEFORE codex.exe ran -- 0 in the ordinary case. Every caller that reads an
-# exit code was therefore told the call succeeded: `Install-CodexProfiles.ps1 -Validate
-# -Deep`, this repo's documented authoritative profile check, printed `[ OK ]` for a profile
-# Codex had just rejected out loud (PR #56, finding PR56-002). The repair is not delayed
-# expansion -- `endlocal` has already destroyed it by that point -- but removing the need for
-# expansion at all: resolve into a variable, then invoke the child as the batch file's LAST
-# command, so its exit code becomes the shim's by default.
+# errorlevel from BEFORE codex ran -- 0 in the ordinary case -- and `Install-CodexProfiles.ps1
+# -Validate -Deep` printed `[ OK ]` for a profile Codex had just rejected (PR #56, PR56-002).
+# So: resolve into a variable, then invoke the child as the batch file's LAST command, so its
+# exit code becomes the shim's by default.
 #
-# The POSIX shim below never had this bug: `exec` replaces the process, so the code is the
-# child's necessarily.
+# Step 3 asks Windows PowerShell for the package: C:\Program Files\WindowsApps cannot be listed
+# by a normal user, so `dir` finds nothing there. It costs a PowerShell start, and runs only
+# when neither cheaper step found a CLI.
 function New-ShimBody {
     param(
-        [Parameter(Mandatory = $true)] [string] $Exe,
-        [string] $BinRoot = '%LOCALAPPDATA%\OpenAI\Codex\bin'
+        [string] $Standalone = '%APPDATA%\npm\codex.cmd',
+        [string] $AppPackageName = 'OpenAI.Codex'
     )
 
     @"
 @echo off
 rem Auto-generated by wp-codex-init\scripts\Install-CodexShims.ps1 -- do not edit.
-rem Resolves the newest Codex build at call time so it survives Codex updates.
+rem Resolves ONE Codex CLI at call time, in Resolve-CodexCli.ps1's order: the standalone CLI,
+rem then %%CODEX_CLI_PATH%%, then the Codex app's bundled codex.exe.
 setlocal
-set "CODEX_BIN=$BinRoot"
 set "CODEX_EXE="
-for /f "delims=" %%D in ('dir /b /o-d "%CODEX_BIN%" 2^>nul') do (
-    if not defined CODEX_EXE if exist "%CODEX_BIN%\%%D\$Exe" set "CODEX_EXE=%CODEX_BIN%\%%D\$Exe"
+if exist "$Standalone" set "CODEX_EXE=$Standalone"
+if not defined CODEX_EXE if defined CODEX_CLI_PATH if exist "%CODEX_CLI_PATH%" set "CODEX_EXE=%CODEX_CLI_PATH%"
+if not defined CODEX_EXE for /f "delims=" %%L in ('powershell.exe -NoProfile -NonInteractive -Command "foreach (`$p in Get-AppxPackage -Name $AppPackageName) { Join-Path `$p.InstallLocation 'app\resources\codex.exe' }" 2^>nul') do (
+    if not defined CODEX_EXE if exist "%%L" set "CODEX_EXE=%%L"
 )
 if not defined CODEX_EXE (
-    echo $Exe not found under %CODEX_BIN% 1>&2
+    echo codex: no Codex CLI found. Install the stable CLI: npm install -g @openai/codex@latest 1>&2
     exit /b 9009
 )
 rem %CODEX_EXE% is expanded as THIS line is parsed, which is before endlocal discards it.
@@ -100,80 +96,102 @@ endlocal & "%CODEX_EXE%" %*
 }
 
 function New-Shim {
-    param(
-        [Parameter(Mandatory = $true)] [string] $Name,
-        [Parameter(Mandatory = $true)] [string] $Exe
-    )
-
-    $body = New-ShimBody -Exe $Exe
-    $path = Join-Path $ShimDir "$Name.cmd"
-    if ($PSCmdlet.ShouldProcess($path, "Write shim for $Exe")) {
+    $body = New-ShimBody
+    $path = Join-Path $ShimDir 'codex.cmd'
+    if ($PSCmdlet.ShouldProcess($path, 'Write codex shim')) {
         # ASCII + CRLF: cmd.exe mis-parses a UTF-8 BOM at the top of a batch file.
         [System.IO.File]::WriteAllText($path, ($body -replace "`r?`n", "`r`n"), [System.Text.Encoding]::ASCII)
         Write-Host "Wrote $path"
     }
 }
 
-# A .cmd shim is found by cmd.exe and PowerShell, which resolve a bare `codex` via
-# PATHEXT. Git Bash does NOT: it looks for an exact filename, so `codex` misses
-# `codex.cmd` and reports "command not found" even with the directory on PATH.
-#
-# That matters because hooks and CI steps are frequently shell scripts. So write an
-# extensionless POSIX shim alongside each .cmd, doing the same newest-build resolution.
-function New-PosixShim {
+# A .cmd shim is found by cmd.exe and PowerShell, which resolve a bare `codex` via PATHEXT. Git
+# Bash does NOT: it looks for an exact filename, so `codex` misses `codex.cmd`. Hooks and CI
+# steps are frequently shell scripts, so an extensionless POSIX shim sits alongside, resolving
+# in the same order. npm writes an extensionless `codex` next to its codex.cmd for the same
+# reason, and that is what step 1 execs here.
+function New-PosixShimBody {
     param(
-        [Parameter(Mandatory = $true)] [string] $Name,
-        [Parameter(Mandatory = $true)] [string] $Exe
+        [string] $AppPackageName = 'OpenAI.Codex'
     )
 
-    $body = @"
+    @"
 #!/bin/sh
 # Auto-generated by wp-codex-init\scripts\Install-CodexShims.ps1 -- do not edit.
-# POSIX counterpart of $Name.cmd, for Git Bash / MSYS, which does not honour PATHEXT.
-bin_root="`$(cygpath -u "`$LOCALAPPDATA" 2>/dev/null || echo "`$LOCALAPPDATA")/OpenAI/Codex/bin"
-newest=""
-for candidate in "`$bin_root"/*/$Exe; do
-    [ -f "`$candidate" ] || continue
-    if [ -z "`$newest" ] || [ "`$candidate" -nt "`$newest" ]; then
-        newest="`$candidate"
-    fi
-done
-if [ -z "`$newest" ]; then
-    echo "$Exe not found under `$bin_root" >&2
-    exit 127
+# POSIX counterpart of codex.cmd, for Git Bash / MSYS, which does not honour PATHEXT.
+# Same order: the standalone CLI, then `$CODEX_CLI_PATH, then the Codex app's bundled codex.exe.
+standalone="`$(cygpath -u "`$APPDATA" 2>/dev/null || echo "`$APPDATA")/npm/codex"
+if [ -f "`$standalone" ]; then exec "`$standalone" "`$@"; fi
+if [ -n "`$CODEX_CLI_PATH" ]; then
+    cli="`$(cygpath -u "`$CODEX_CLI_PATH" 2>/dev/null || echo "`$CODEX_CLI_PATH")"
+    if [ -f "`$cli" ]; then exec "`$cli" "`$@"; fi
 fi
-exec "`$newest" "`$@"
+app="`$(powershell.exe -NoProfile -NonInteractive -Command "foreach (\`$p in Get-AppxPackage -Name $AppPackageName) { Join-Path \`$p.InstallLocation 'app\resources\codex.exe' }" 2>/dev/null | head -n 1 | tr -d '\r')"
+if [ -n "`$app" ]; then
+    app="`$(cygpath -u "`$app" 2>/dev/null || echo "`$app")"
+    if [ -f "`$app" ]; then exec "`$app" "`$@"; fi
+fi
+echo "codex: no Codex CLI found. Install the stable CLI: npm install -g @openai/codex@latest" >&2
+exit 127
 "@
+}
 
-    $path = Join-Path $ShimDir $Name
-    if ($PSCmdlet.ShouldProcess($path, "Write POSIX shim for $Exe")) {
+function New-PosixShim {
+    $path = Join-Path $ShimDir 'codex'
+    if ($PSCmdlet.ShouldProcess($path, 'Write POSIX codex shim')) {
         # LF endings and no BOM: /bin/sh chokes on CRLF in a shebang line.
-        $lf = $body -replace "`r`n", "`n"
+        $lf = (New-PosixShimBody) -replace "`r`n", "`n"
         [System.IO.File]::WriteAllText($path, $lf, (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "Wrote $path"
     }
 }
 
-New-Shim      -Name 'codex' -Exe 'codex.exe'
-New-PosixShim -Name 'codex' -Exe 'codex.exe'
+# The user PATH with $ShimDir first: added if absent, MOVED to the front if present further
+# back, every other entry kept in order, empty entries dropped. Pure -- the caller reads and
+# writes the registry -- so Test-Scripts.ps1 can prove the ordering and the idempotence by AST
+# without touching a real PATH (#78).
+function Get-PathWithShimFirst {
+    param(
+        [AllowEmptyString()] [AllowNull()] [string] $UserPath,
+        [Parameter(Mandatory = $true)] [string] $Dir
+    )
+    $want = $Dir.TrimEnd('\')
+    $rest = @(([string] $UserPath) -split ';' | Where-Object { $_ -ne '' -and $_.TrimEnd('\') -ine $want })
+    (@($Dir) + $rest) -join ';'
+}
+
+New-Shim
+New-PosixShim
 
 # ripgrep needs a real rg.exe, not a shim.
 #
-# Codex resolves its search tool by looking for the literal filename `rg.exe` on PATH.
-# A shim named `rg.cmd` satisfies cmd.exe and PowerShell but NOT Codex: with rg.cmd on
-# PATH and resolving correctly, `codex doctor` still reported
-#     search command rg.exe / search provider system / readiness: program not found
-# and Codex stayed on its degraded fallback search for the whole session.
+# Codex resolves its search tool by looking for the literal filename `rg.exe` on PATH. A shim
+# named `rg.cmd` satisfies cmd.exe and PowerShell but NOT Codex: with rg.cmd on PATH and
+# resolving correctly, `codex doctor` still reported "program not found".
 #
-# So copy the bundled binary in rather than shimming it. Refreshed whenever the source
-# build is newer, which keeps it current across Codex updates -- the copy is only ever
-# a ripgrep binary, so a slightly stale one is harmless, unlike a stale CLI.
-$rgSource = Get-ChildItem -LiteralPath $codexBinRoot -Filter 'rg.exe' -Recurse -File -ErrorAction SilentlyContinue |
-    Sort-Object -Property LastWriteTime -Descending |
-    Select-Object -First 1
+# So copy a bundled binary in, from the same source order as the CLI: the npm package vendors
+# one (node_modules\@openai\codex-win32-<arch>\vendor\...\codex-path\rg.exe), and so does the
+# app (app\resources\rg.exe). Refreshed whenever it differs -- the copy is only ever a ripgrep
+# binary, so a slightly stale one is harmless, unlike a stale CLI.
+$rgSource = $null
+$npmVendor = Join-Path $env:APPDATA 'npm\node_modules\@openai\codex\node_modules\@openai'
+if (Test-Path -LiteralPath $npmVendor) {
+    $rgSource = Get-ChildItem -LiteralPath $npmVendor -Filter 'rg.exe' -Recurse -File -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+}
+if ($null -eq $rgSource) {
+    try {
+        foreach ($p in @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)) {
+            $candidate = Join-Path $p.InstallLocation 'app\resources\rg.exe'
+            if ($null -eq $rgSource -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $rgSource = Get-Item -LiteralPath $candidate }
+        }
+    } catch {
+        $rgSource = $null
+    }
+}
 
 if ($null -eq $rgSource) {
-    Write-Warning "No bundled rg.exe found under '$codexBinRoot'. Codex's search will stay degraded."
+    Write-Warning "No bundled rg.exe found (npm @openai/codex or the Codex app). Codex's search will stay degraded."
 } else {
     $rgTarget = Join-Path $ShimDir 'rg.exe'
     $needsCopy = $true
@@ -200,28 +218,22 @@ foreach ($stale in @('rg.cmd', 'rg')) {
     }
 }
 
-# Add the shim dir to the user PATH, once.
+# Put the shim dir FIRST on the user PATH (#78).
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if ($null -eq $userPath) { $userPath = '' }
-$entries = $userPath -split ';' | Where-Object { $_ -ne '' }
-$already = $false
-foreach ($e in $entries) {
-    if ($e.TrimEnd('\') -ieq $ShimDir.TrimEnd('\')) { $already = $true }
-}
-
-if ($already) {
-    Write-Host "PATH already contains $ShimDir"
-} else {
-    if ($PSCmdlet.ShouldProcess('User PATH', "Append $ShimDir")) {
-        $newPath = ($entries + $ShimDir) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "Appended $ShimDir to user PATH."
-        Write-Host "Open a NEW terminal for this to take effect."
-    }
+$newPath = Get-PathWithShimFirst -UserPath $userPath -Dir $ShimDir
+$oldNormal = (@($userPath -split ';' | Where-Object { $_ -ne '' })) -join ';'
+if ($newPath -eq $oldNormal) {
+    Write-Host "User PATH already starts with $ShimDir"
+} elseif ($PSCmdlet.ShouldProcess('User PATH', "Put $ShimDir first")) {
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    Write-Host "Put $ShimDir first on the user PATH."
+    Write-Host "Open a NEW terminal for this to take effect."
 }
 
 # Make it usable in the current session too.
-if ($env:Path -notlike "*$ShimDir*") { $env:Path = "$env:Path;$ShimDir" }
+$env:Path = Get-PathWithShimFirst -UserPath $env:Path -Dir $ShimDir
 
 Write-Host ''
 Write-Host 'Verify with:  codex --version   and   rg --version'
+Write-Host 'Then run .\scripts\Verify-CodexSetup.ps1 -- it fails on a pre-release or below-minimum CLI.'

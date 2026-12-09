@@ -1,99 +1,144 @@
 # 01 — Install and paths
 
-## What's installed on AKASHA
+## One Codex CLI per box
 
-| Component | Where | Notes |
+**Rule.** A Wolfpack box runs **one** Codex CLI: the **stable standalone CLI** (`npm install -g
+@openai/codex@latest`), at or above the **recorded minimum, 0.175.0**. Pre-releases (`-alpha`,
+`-beta`, …) are never the reviewer's CLI, whatever their number. The desktop app's bundled
+`codex.exe` is the fallback when no standalone CLI is installed, not a second channel.
+([#106](https://github.com/wolfpackdata/wp-codex-init-public/issues/106), absorbing
+[#78](https://github.com/wolfpackdata/wp-codex-init-public/issues/78).)
+
+**Resolution order** — [`scripts/Resolve-CodexCli.ps1`](../scripts/Resolve-CodexCli.ps1) and both
+`codex` shims use the same order, and the first hit wins:
+
+1. **The standalone CLI** — `%APPDATA%\npm\codex.cmd` (npm's default global prefix on Windows).
+2. **`$env:CODEX_CLI_PATH`** — the Codex app sets this for its own child processes, naming its
+   bundled CLI.
+3. **The app's bundled CLI** — `<InstallLocation>\app\resources\codex.exe` of the `OpenAI.Codex`
+   MSIX package, found with `Get-AppxPackage`. `C:\Program Files\WindowsApps` cannot be listed by
+   a normal user, so the scripts ask for the package and never list the directory.
+
+The legacy `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe` builds are **no longer consulted**.
+The old shim picked the newest directory there by date, and that is how MENTAT's scripted
+reviews came to run a stale alpha.
+
+**Why the standalone CLI first.** It is the channel the Admin chooses and updates on purpose. The
+app updates on its own schedule and has shipped alpha builds (`0.174.0-alpha.17` in the 2026-12-01
+package). Pinning to the app alone was considered and rejected for that reason.
+
+**Why a minimum, and where it lives.** `Verify-CodexSetup.ps1 -MinimumCodexVersion` (default
+`0.175.0`) is the one recorded value. On 2026-12-09 the npm registry's `latest` dist-tag for
+`@openai/codex` was `0.175.0` (published 2026-12-09), and its `alpha` tag was `0.177.0-alpha.2`.
+Raise the default when the boxes move to a newer stable release.
+
+### What Verify checks
+
+Check 1 of `Verify-CodexSetup.ps1` resolves the CLI, then:
+
+- **FAIL** when the resolved CLI is a pre-release, or below the minimum. Each failure names the build,
+  its path and the fix.
+- **WARN** when more than one Codex CLI resolves on PATH, naming every `codex` there with its version.
+  Two cases count. One is an entry outside the shim directory and the resolved CLI's own directory: a
+  second install. The other is an entry that reports a different build from the resolved CLI. That is
+  usually a shim written by an older `Install-CodexShims.ps1`, still resolving a legacy build. The shim
+  and the npm CLI it forwards to are **one** CLI, so a healthy box has both on PATH and passes.
+
+### Measured on MENTAT, 2026-12-09 (before the move to stable)
+
+| Candidate | Path | `--version` |
 |---|---|---|
-| Codex CLI | `%LOCALAPPDATA%\OpenAI\Codex\bin\<build-hash>\codex.exe` | `0.150.0-alpha.8` as of 2026-08-28 |
-| VS Code extension | `openai.chatgpt-26.825.32147-win32-x64` | the in-editor surface |
-| Codex home | `%USERPROFILE%\.codex` (`C:\Users\ryanp\.codex`) | config, skills, credentials |
-| Auth mode | `auth_mode: "chatgpt"` | ChatGPT account, **no** `OPENAI_API_KEY` |
-| ripgrep | `%LOCALAPPDATA%\OpenAI\Codex\bin\<build-hash>\rg.exe` | bundled, but not on PATH |
+| Wolfpack shim (old generator) | `%LOCALAPPDATA%\Wolfpack\bin\codex.cmd` → newest `%LOCALAPPDATA%\OpenAI\Codex\bin\5449c1f0f26f1f98\codex.exe` | `0.167.0-alpha.3.2` |
+| npm global | `%APPDATA%\npm\codex.cmd` | `0.154.0` |
+| App package `OpenAI.Codex` 26.1201.5006.0 | `C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app\resources\codex.exe` | `0.174.0-alpha.17` |
 
-## The hash-versioned path problem
+`where.exe codex` listed the shim directory first, then npm. The old Verify printed `[ OK ] Codex CLI
+resolves` for the alpha. The new one resolves npm's `0.154.0`, **fails** it as below the minimum,
+and warns that the installed shim still runs a different build.
 
-The Codex desktop app installs its CLI under a directory named for the build hash:
+### Moving a box to the stable CLI (Admin)
+
+Run these at the box itself, in **Windows PowerShell 5.1 or pwsh**, with Codex sessions closed. They
+are the Admin's to run on each box: Claude never runs them on a remote machine.
+
+```powershell
+# 1. Install (or upgrade to) the stable standalone CLI.
+npm install -g @openai/codex@latest
+& "$env:APPDATA\npm\codex.cmd" --version          # expect codex-cli 0.175.0 or later, no -alpha
+
+# 2. Remove the legacy hash-versioned builds. Nothing resolves them any more; the stale alpha lives here.
+#    Look first; then remove. If an app update recreates the folder, that is harmless: nothing resolves it.
+Get-ChildItem "$env:LOCALAPPDATA\OpenAI\Codex\bin" -Filter codex.exe -Recurse -ErrorAction SilentlyContinue |
+    ForEach-Object { '{0}  {1}' -f $_.FullName, (& $_.FullName --version) }
+if (Test-Path "$env:LOCALAPPDATA\OpenAI\Codex\bin") { Remove-Item "$env:LOCALAPPDATA\OpenAI\Codex\bin" -Recurse -Force }
+
+# 3. Remove any other global Codex install that `where.exe codex` lists (bun, a stray copy), e.g.:
+#    bun remove -g @openai/codex
+where.exe codex                                    # expect only ...\Wolfpack\bin and ...\npm entries
+
+# 4. Rewrite the shims (new resolution order), copy rg.exe from the npm package, put the shim dir first on PATH.
+.\scripts\Install-CodexShims.ps1
+
+# 5. In a NEW terminal:
+codex --version                                    # same build as step 1
+.\scripts\Verify-CodexSetup.ps1                    # [ OK ] stable release; [ OK ] One Codex CLI on PATH
+```
+
+The desktop app's bundled CLI stays where it is: it belongs to the app, and is reached only as
+fallback 2 or 3. **Don't** uninstall the app to remove it.
+
+## Stable shims on PATH
+
+Resolution solves it for scripts in this repo, not for `codex` typed at a prompt or invoked by
+something you don't control. [`scripts/Install-CodexShims.ps1`](../scripts/Install-CodexShims.ps1)
+creates a **stable** directory and populates it:
 
 ```
-C:\Users\ryanp\AppData\Local\OpenAI\Codex\bin\d0097be4feba73d0\codex.exe
+%LOCALAPPDATA%\Wolfpack\bin\codex.cmd   shim -> the one CLI, in the order above
+%LOCALAPPDATA%\Wolfpack\bin\codex       POSIX shim, same order, for Git Bash
+%LOCALAPPDATA%\Wolfpack\bin\rg.exe      a COPY of the bundled ripgrep (not a shim)
 ```
 
-Two consequences, both of which bite automation rather than interactive use:
+**Precedence rule (#78): the shim directory comes first on the user PATH.** The installer puts it at
+the front, and moves it there if it is already further back. It used to *append*, so anything
+installed earlier, such as `%APPDATA%\npm`, shadowed it by construction. HKCU only, no elevation, and
+a re-run is a no-op. Because the shims resolve at call time, an update to the npm CLI or to the app
+does not break them.
 
-1. **That directory is not on PATH.** `codex` is not a command in a fresh shell. Anything that
-   shells out to `codex` — a hook, a `/loop`, a CI step, a script — cannot find it.
-2. **The hash changes on every update.** So the obvious workaround, pasting the full path into
-   a script, works until the next update and then fails. Worse, it fails *later*, in a context
-   you have stopped thinking about.
-
-### Fix: resolve, never hardcode
-
-[`scripts/Resolve-CodexCli.ps1`](../scripts/Resolve-CodexCli.ps1) finds the CLI in three steps:
-`codex` already on PATH → newest `codex.exe` under the install root (by `LastWriteTime`) →
-`$env:CODEX_CLI_PATH`, which the Codex app sets for its own child processes.
+**No script hardcodes a CLI path.** Every script resolves it:
 
 ```powershell
 $codex = & .\scripts\Resolve-CodexCli.ps1 -Quiet
 & $codex mcp list
 ```
 
-Every script in this repo starts this way. **No script hardcodes the path.**
+### History: the hash-versioned path (before #106)
 
-### Fix: stable shims on PATH
-
-Resolution solves it for scripts in this repo, not for `codex` typed at a prompt or invoked by
-something you don't control. [`scripts/Install-CodexShims.ps1`](../scripts/Install-CodexShims.ps1)
-creates a **stable** directory that never changes and populates it:
-
-```
-%LOCALAPPDATA%\Wolfpack\bin\codex.cmd   shim -> newest ...\bin\<hash>\codex.exe
-%LOCALAPPDATA%\Wolfpack\bin\codex       POSIX shim, same resolution, for Git Bash
-%LOCALAPPDATA%\Wolfpack\bin\rg.exe      a COPY of the bundled ripgrep (not a shim)
-```
-
-Only that one stable directory goes on the **user** PATH (HKCU — no elevation). Because the
-shims resolve at call time, a Codex update does not break them.
-
-### Confirmed against a real update
-
-On 2026-08-28, restarting the ChatGPT app pulled Codex `0.150.0-alpha.8` → `0.150.0-alpha.12.2`
-and **replaced both build directories** — `d0097be4…` and `b91d382e…` became `fac60c5e…` and
-`532be593…`. The old paths no longer exist.
-
-| | Outcome |
-|---|---|
-| A hardcoded `…\bin\d0097be4feba73d0\codex.exe` | **broken** — the path is gone, one day after it was current |
-| `codex.cmd` / `codex` shims | **survived untouched**, PowerShell and Git Bash, no installer re-run |
-| `Resolve-CodexCli.ps1` | resolved correctly with no change |
-| The copied `rg.exe` | **went stale** — hashes differed against the new build |
-
-**So: after a Codex update, re-run `Install-CodexShims.ps1`.** The `codex` shims genuinely do
-not need it — they re-resolve at call time — but the ripgrep *copy* does, and a stale one leaves
-`codex doctor` reporting a version mismatch against the bundled build. The installer is
-idempotent, so re-running it is free.
-
-This is also the sharpest available argument for the resolve-never-hardcode rule: the hardcoded
-path did not survive a single day.
+The desktop app used to install its CLI under `%LOCALAPPDATA%\OpenAI\Codex\bin\<build-hash>\`,
+never on PATH, with a hash that changed on every update. On 2026-08-28 (AKASHA, `0.150.0-alpha.8` →
+`0.150.0-alpha.12.2`) an update replaced both build directories. A hardcoded path broke one day after
+it was current, while the shims and `Resolve-CodexCli.ps1` survived untouched. That is the
+resolve-never-hardcode rule. The current app ships as an MSIX package instead, and the old
+directories can linger with stale builds, which is why they are no longer resolved.
 
 **Two shims for `codex`, and a copy for `rg`** — both non-obvious, both learned the hard way:
 
 - **Git Bash does not honour `PATHEXT`.** It looks for an exact filename, so a bare `codex`
   misses `codex.cmd` and reports "command not found" even with the directory on PATH. Since
   hooks and CI steps are frequently shell scripts, an extensionless POSIX shim sits alongside
-  the `.cmd` doing the same newest-build resolution.
+  the `.cmd`, resolving in the same order (npm writes its own extensionless `codex` too).
 - **Codex needs a literal `rg.exe`, so ripgrep is copied rather than shimmed.** Codex resolves
   its search tool by exact filename. With `rg.cmd` on PATH and `rg` resolving perfectly,
-  `codex doctor` still reported `program not found` and Codex stayed on its degraded fallback
-  search for the entire session. Copying the bundled binary in fixes it:
-  `✓ search  ripgrep 15.2.0 (system, rg.exe)`. The installer refreshes the copy when the
-  bundled build is newer — a slightly stale ripgrep is harmless, unlike a stale CLI.
+  `codex doctor` still reported `program not found`. The installer copies `rg.exe` from the npm
+  package (`node_modules\@openai\codex-win32-<arch>\vendor\…\codex-path\rg.exe`), else from the
+  app package (`app\resources\rg.exe`), and refreshes the copy when it differs. **Re-run
+  `Install-CodexShims.ps1` after a CLI upgrade** to refresh it.
 
 > **Gotcha the extensionless shim introduces.** With both `codex.cmd` and `codex` in one
 > directory, PowerShell counts *both* as Applications, so `Get-Command codex` returns **two**
 > objects. Calling `.Source` on that array yields the two paths joined by a space, which fails
-> at the call site with a confusing "term is not recognized" naming a doubled path.
-> `Resolve-CodexCli.ps1` takes `[0]` — correct rather than arbitrary, since Get-Command returns
-> matches in PATHEXT order, preferring the real `.cmd` over the shell shim.
+> at the call site with a confusing "term is not recognized" naming a doubled path. Take `[0]`,
+> as every script here does.
 
 ```powershell
 .\scripts\Install-CodexShims.ps1 -WhatIf   # inspect
@@ -117,9 +162,9 @@ rg --version
       search command readiness   program not found
 ```
 
-Codex shells out to `rg.exe` **from PATH** for file search. Ripgrep ships inside the same
-hash-versioned bin directory — so it is present, and unreachable, for exactly the same reason
-`codex` is. The failure is quiet: Codex does not error, it falls back to a slower and less
+Codex shells out to `rg.exe` **from PATH** for file search. Ripgrep ships alongside the CLI,
+inside the npm package and the app package, and neither location is on PATH. So it is present
+and still unreachable. The failure is quiet: Codex does not error, it falls back to a slower and less
 accurate search for the **whole session**, and you get worse answers without being told why.
 
 The shim installer fixes this by copying the bundled `rg.exe` into the stable directory. Note
@@ -237,7 +282,8 @@ cannot ship a static-only reviewer without the report saying so.
 .\scripts\Verify-CodexSetup.ps1
 ```
 
-Checks the CLI resolves, `rg` is reachable, MCP servers are configured and authenticated, the
+Checks that the CLI resolves to one stable build at or above the minimum, and warns if PATH holds
+another (see [One Codex CLI per box](#one-codex-cli-per-box)). Then it checks that `rg` is reachable, MCP servers are configured and authenticated, the
 Notion identity is Main, the profiles are valid, and both `AGENTS.md` files are present and
 under the truncation limit.
 

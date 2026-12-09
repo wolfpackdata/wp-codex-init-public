@@ -237,8 +237,8 @@ if ($Deep) {
 # the child runs -- so the shim returned 0 no matter what Codex said, and -Deep certified
 # profiles Codex had rejected out loud (PR #56, finding PR56-002). Install-CodexShims.ps1 no
 # longer writes that, but fixing the generator does not repair a shim already sitting on a
-# box, and Resolve-CodexCli.ps1 prefers PATH -- which on Windows PATHEXT order is exactly
-# that .cmd. So -Deep proves the channel before trusting it.
+# box, and Resolve-CodexCli.ps1's standalone CLI is itself a .cmd (npm's codex.cmd). So -Deep
+# proves the channel before trusting it.
 #
 # The probe is an unknown option: Codex rejects it during argument parsing, with no model
 # turn, no network and no config read. A zero here means the exit code is not reaching us.

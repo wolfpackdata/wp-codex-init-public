@@ -4,7 +4,10 @@
 
 .DESCRIPTION
     Checks, in order:
-      1. Codex CLI resolves.
+      1. Codex CLI resolves (Resolve-CodexCli.ps1's one source), is a STABLE release at or
+         above -MinimumCodexVersion -- a pre-release or an older build is a FAILURE -- and is
+         the only Codex CLI on PATH: a second install, or a shim that resolves a different
+         build, is a WARNING naming every `codex` on PATH (#106).
       2. `rg.exe` is reachable (Codex's file search degrades silently without it).
       3. The required MCP servers are configured.
       4. Each required server is authenticated.
@@ -109,6 +112,13 @@
     cannot be tested, and the failure branch would then be the one branch of this check
     that ships having never once run.
 
+.PARAMETER MinimumCodexVersion
+    The oldest Codex CLI release this setup accepts -- THE recorded minimum (#106). Default
+    0.175.0: the npm `latest` dist-tag of @openai/codex on 2026-12-09. Check 1 FAILS when the
+    resolved CLI is below it, and fails on ANY pre-release (`-alpha`, `-beta`, ...) whatever its
+    number. Raise the default when the box is moved to a newer stable release; a parameter, like
+    the thresholds above, so the failure branch can be exercised on a healthy box.
+
 .EXAMPLE
     .\scripts\Verify-CodexSetup.ps1
 
@@ -131,7 +141,9 @@ param(
     [ValidateRange(1, 3650)]
     [int] $RenewalWarningDays = 14,
     [ValidateRange(0, 3650)]
-    [int] $FailAtDays = 3
+    [int] $FailAtDays = 3,
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string] $MinimumCodexVersion = '0.175.0'
 )
 
 # The host every check below is about. Named rather than implied, because an unqualified
@@ -186,8 +198,8 @@ function Test-Step {
 # Every model turn this script starts goes through here, and the prompt travels on STDIN,
 # never as an argument.
 #
-# `codex` resolves to a .cmd shim on this box (Resolve-CodexCli.ps1 takes the first PATHEXT
-# match), and a batch file mangles a multi-line ARGUMENT. Measured twice: on 2026-09-02 a
+# `codex` can resolve to a .cmd (Resolve-CodexCli.ps1's standalone CLI is npm's codex.cmd, and
+# the Wolfpack shim is one too), and a batch file mangles a multi-line ARGUMENT. Measured twice: on 2026-09-02 a
 # four-line prompt reached check 10 with its questions missing and Codex asked for them back;
 # on 2026-09-08 check 11's here-string never reached Codex at all, so the reviewer wrote no
 # manifest.md and a healthy envelope was reported broken (#61). A truncated prompt does not
@@ -445,6 +457,81 @@ function Get-PinnedModelVerdict {
     @{ Ok = $false; Warn = $true; Detail = ($lines -join "`n         ") }
 }
 
+# Judge the resolved CLI's `--version` text against the recorded minimum (#106). A FAIL, not a
+# WARN, in both directions: a pre-release is a build nobody chose (on 2026-12-09 MENTAT's
+# scripted reviews ran a stale 0.167.0-alpha.3.2 that a shim picked by directory date), and an
+# out-of-date stable build is one the setup was never verified against. Any SemVer pre-release
+# suffix counts, whatever the number in front of it: 0.180.0-alpha.1 is still an alpha. Pure,
+# so Test-Scripts.ps1 lifts it by AST and feeds it the strings measured on that box.
+function Get-CodexVersionVerdict {
+    param(
+        [AllowEmptyString()] [string] $VersionText,
+        [string] $Path,
+        [Parameter(Mandatory = $true)] [string] $Minimum
+    )
+    $fix = 'Fix: npm install -g @openai/codex@latest, then re-run this check (docs/01-install-and-paths.md, "One Codex CLI per box").'
+    if ([string] $VersionText -notmatch '(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z][0-9A-Za-z.\-]*)?') {
+        return @{ Ok = $false; Detail = "Could not read a version from '$VersionText' ($Path). $fix" }
+    }
+    $core = '{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]
+    $pre  = $Matches[4]
+    $said = ([string] $VersionText).Trim()
+    if (-not [string]::IsNullOrEmpty($pre)) {
+        return @{ Ok = $false
+            Detail = "$said is a PRE-RELEASE build ($core$pre) at $Path. This setup runs stable releases only, minimum $Minimum. $fix" }
+    }
+    if ([version] $core -lt [version] $Minimum) {
+        return @{ Ok = $false
+            Detail = "$said is below the recorded minimum $Minimum ($Path). $fix" }
+    }
+    @{ Ok = $true; Detail = "$said, stable, minimum $Minimum  ($Path)" }
+}
+
+# Judge every `codex` on PATH against the one Resolve-CodexCli.ps1 chose (#106, absorbing #78).
+# Entries are @{ Path; Version } -- the caller runs each one's `--version`; this only compares.
+# Two things make a second CLI, and both WARN with EVERY entry named:
+#   an entry outside the shim directory and the resolved CLI's own directory -- a second
+#     install (a bun global, a stray copy), which drifts from the first sooner or later;
+#   an entry that reports a different version from the resolved CLI -- most often a shim
+#     written by an older Install-CodexShims.ps1 that still resolves a legacy build.
+# The shim directory and the standalone CLI's directory (npm's, on a standard box) are ONE CLI,
+# not two: the shim forwards to that CLI by construction, and that is checked, by version.
+# No `codex` on PATH at all is a WARN too: scripts still resolve, a prompt does not.
+function Get-CodexPathVerdict {
+    param(
+        [object[]] $Entries,
+        [Parameter(Mandatory = $true)] [string] $ResolvedPath,
+        [AllowEmptyString()] [string] $ResolvedVersion,
+        [Parameter(Mandatory = $true)] [string] $ShimDir
+    )
+    $fix = 'Fix: keep ONE CLI -- npm install -g @openai/codex@latest; remove the others; re-run .\scripts\Install-CodexShims.ps1 (docs/01-install-and-paths.md, "One Codex CLI per box").'
+    $list = @($Entries | Where-Object { $null -ne $_ })
+    if ($list.Count -eq 0) {
+        return @{ Ok = $false; Warn = $true
+            Detail = "No ``codex`` on PATH. Scripts resolve $ResolvedPath, but a prompt or a hook cannot. Fix: .\scripts\Install-CodexShims.ps1" }
+    }
+    $shim     = $ShimDir.TrimEnd('\')
+    $resolved = (Split-Path -Parent $ResolvedPath).TrimEnd('\')
+    $want     = ([string] $ResolvedVersion).Trim()
+    $lines    = @()
+    $problems = 0
+    foreach ($e in $list) {
+        $dir  = (Split-Path -Parent ([string] $e.Path)).TrimEnd('\')
+        $ver  = ([string] $e.Version).Trim()
+        if ([string]::IsNullOrEmpty($ver)) { $ver = '<no version>' }
+        $tags = @()
+        if ($dir -ine $shim -and $dir -ine $resolved) { $tags += 'SECOND INSTALL' }
+        if ($ver -ne $want)                           { $tags += 'DIFFERENT BUILD' }
+        if ($tags.Count -gt 0) { $problems++ }
+        $lines += ('{0}  ->  {1}{2}' -f $e.Path, $ver, $(if ($tags.Count -gt 0) { '  [' + ($tags -join ', ') + ']' } else { '' }))
+    }
+    if ($problems -eq 0) {
+        return @{ Ok = $true; Detail = ("{0} on PATH, all running {1}" -f $list.Count, $want) }
+    }
+    $head = "More than one Codex CLI resolves on PATH; the resolved one is $ResolvedPath ($want):"
+    @{ Ok = $false; Warn = $true; Detail = ((@($head) + $lines + @($fix)) -join "`n         ") }
+}
+
 # Servers this setup considers required, and whether they must be authenticated.
 $RequiredServers = @(
     [pscustomobject]@{ Name = 'notion'; MustAuth = $true }
@@ -457,14 +544,36 @@ Write-Host '========================'
 # --- 1. CLI ----------------------------------------------------------------------
 Test-Step 'Codex CLI resolves' {
     $script:codex = & (Join-Path $PSScriptRoot 'Resolve-CodexCli.ps1') -Quiet
-    $v = (& $script:codex --version) -join ' '
-    @{ Ok = $true; Detail = "$v  ($script:codex)" }
+    @{ Ok = $true; Detail = $script:codex }
 }
 
 $codex = $script:codex
 if ($null -eq $codex) {
     Write-Host 'Cannot continue without the Codex CLI.' -ForegroundColor Red
     exit 1
+}
+
+# Each `--version` under 'Continue': a CLI that writes to stderr must become a verdict, not a
+# terminating ErrorRecord (#38). Returns the text, or '' when the call itself failed.
+function Get-CliVersionText([string] $Exe) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { ((& $Exe --version 2>$null) | ForEach-Object { "$_" }) -join ' ' } catch { '' } finally { $ErrorActionPreference = $prevEap }
+}
+
+$script:codexVersion = Get-CliVersionText $codex
+Test-Step ("Codex CLI is a stable release, at least {0}" -f $MinimumCodexVersion) {
+    Get-CodexVersionVerdict -VersionText $script:codexVersion -Path $codex -Minimum $MinimumCodexVersion
+}
+
+Test-Step 'One Codex CLI on PATH' {
+    # Extensionless entries are the Git Bash counterparts of a .cmd in the same directory (the
+    # Wolfpack shim's, npm's); PowerShell cannot run them, and their sibling speaks for them.
+    $onPath = @(Get-Command -Name 'codex' -All -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { [System.IO.Path]::GetExtension($_.Source) -ne '' })
+    $entries = foreach ($c in $onPath) { [pscustomobject]@{ Path = $c.Source; Version = (Get-CliVersionText $c.Source) } }
+    Get-CodexPathVerdict -Entries @($entries) -ResolvedPath $codex -ResolvedVersion $script:codexVersion `
+        -ShimDir (Join-Path $env:LOCALAPPDATA 'Wolfpack\bin')
 }
 
 # --- 2. ripgrep ------------------------------------------------------------------
