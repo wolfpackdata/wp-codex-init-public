@@ -102,7 +102,7 @@ Where they differ, and it matters:
 | Declared in | `~/.claude/settings.json`, `hooks` key | `~/.codex/hooks.json`, **or** `[hooks]` in `~/.codex/config.toml`; same pair again in a repo's `.codex/`. Both in one layer loads both and warns |
 | Layering | one file | every layer that matches **runs**; a nearer layer does not replace a further one |
 | Selects tools by | `matcher` — a **regex on the tool name** (`^(Bash\|PowerShell)$`) | the same: `matcher`, a regex on the tool name (`"^Bash$"`, `"mcp__filesystem__.*"`). On `SessionStart` it matches the start source, on `PreCompact` the trigger, and on `Stop` it is ignored |
-| Change control | edit the file; it takes effect on the next session | a persisted **`trusted_hash`**: an edited hook stops running until re-trusted — a real safety property and a real footgun in automation (§7) |
+| Change control | edit the file; it takes effect on the next session | a persisted **`trusted_hash`**: a hook whose definition changed stops running until re-trusted — a real safety property and a real footgun in automation (§7) |
 | Refusal | **`exit 2`** blocks and feeds stderr back to the model. Any other non-zero is a *non-blocking* error: **the tool call proceeds** and only the user sees stderr | **the same.** The binary's own error strings say so: *"PreToolUse hook exited with code 2 but did not write a blocking reason to stderr"*. A structured `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":…}}` on stdout is the alternative, not the requirement |
 | `SessionStart` stdout | added to the session's context | the same, via `hookSpecificOutput.additionalContext`; oversized output spills to a file |
 | Handler fields | `type`, `command`, `timeout` | `type`, `command`, **`commandWindows`** (a per-OS command, which removes the need for two adapter files), `timeout`, `async`, `statusMessage`, `additionalContextLimit` |
@@ -364,10 +364,13 @@ The Codex adapter lives in [`wp-codex-sop`](https://github.com/wolfpackdata/wp-c
 `hooks/`, with its own install page. Two things about it are worth knowing from here, because
 they have no counterpart on the Claude side and they are how a Codex hook silently stops working:
 
-- **A hook does not run until it is trusted, and editing it un-trusts it.** Codex records a hash
-  per hook; a changed hook is marked *modified* and skipped until it is reviewed again with the
-  `/hooks` command. So `git pull` in the hooks repo is enough to disable every hook on the box,
-  quietly. Re-trust after every pull that touches `hooks/`.
+- **A hook does not run until it is trusted, and editing its definition un-trusts it.** Codex
+  records a hash per hook; a changed hook is marked *modified* and skipped until it is reviewed
+  again with the `/hooks` command. The hash covers the **definition** in `hooks.json` (event,
+  matcher, command), not the script the command runs: read from Codex's `hook_hash` at 0.175.0 and
+  0.180.0. So re-trust after reinstalling a changed `hooks.json`; a `git pull` that only edits a
+  script neither disables the hook nor asks you to review it. `Verify-CodexSetup.ps1` warns about
+  modified and untrusted hooks.
 - **`--dangerously-bypass-hook-trust` exists and is not a fix.** It runs enabled-but-untrusted
   hooks for one invocation. It belongs in a deliberate experiment, never in a script or an alias
   — an automation that carries it has turned the trust gate off permanently while still looking

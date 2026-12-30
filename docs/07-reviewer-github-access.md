@@ -92,8 +92,38 @@ The replacement is **quarantine**, not read-only:
 - `approval_policy = "never"` is the load-bearing half: stdin is closed, so a blocked write must
   **fail rather than ask**. A prompt nobody can answer is a hung run, not a guardrail.
 
-So *what may it write during a review* has an exact answer: **its run folder, and gh's own config
-directory.** Everything else — the code under review included — fails rather than asks.
+So *what may it write during a review* has an exact answer: **its run folder, gh's own config
+directory, and the system temp directories.** Everything else — the code under review included — fails rather than asks.
+
+### Which sandbox settings carry the quarantine (evaluated 2026-12-30, #107)
+
+**Decision: keep `sandbox_mode = "workspace-write"`, and leave `[windows] sandbox` to the base config.**
+
+The write-outside-the-run-folder test was run on MENTAT (Windows 10.0.26300) with the desktop app's
+CLI, `0.180.0-alpha.5.1`, through `codex sandbox` under `[windows] sandbox = "mxc"`, in a scratch
+repository with a temporary `CODEX_HOME`:
+
+| Probe | `sandbox_mode` | `default_permissions` (extends `:workspace`) |
+|---|---|---|
+| write in the run folder | allowed | allowed |
+| write in the reviewer's gh directory | allowed | allowed |
+| write to `../../README.md` | **refused** | **refused** |
+| `git commit` in the repository above | **refused** | **refused** |
+| reach `api.github.com` | yes | yes |
+
+- **`default_permissions` gains nothing here.** It holds the same boundary, but permission profiles
+  are marked beta, and Codex drops `default_permissions` for the older settings whenever any loaded
+  config file sets `sandbox_mode`. A stray base-config line would then change the quarantine silently.
+- **`mxc` holds the boundary** and runs commands as you, not as a separate account, so per-user
+  `python`, `uv` and `pwsh` installs all ran inside it (the #80 problem does not arise). `elevated` stays
+  for now because the profile cannot assume MXC: naming it on a box without support is an error.
+  `features.prefer_mxc = true` is the form that falls back, and the validator accepts it.
+- **Not tested:** `elevated` on 0.175 or later, a stable 0.175+ build, and a full model-driven review.
+  Run `Verify-CodexSetup.ps1 -Envelope` on the upgraded CLI before relying on either.
+
+**A repository under your temp folder is not quarantined.** `workspace-write` also makes the system
+temp directories writable, so with the clone under `%TEMP%` the same probe wrote `../../README.md` and
+committed. Review from a clone outside `%TEMP%`.
 
 ### The `write` profile stays offline — a decision, not an oversight
 
@@ -289,8 +319,11 @@ variables set to sentinel values saw **both, intact, inside the sandbox**. The p
 drops them:
 
 ```toml
-[shell_environment_policy]
-exclude = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+[shell_environment_policy.filters]
+GH_TOKEN = "exclude"
+GITHUB_TOKEN = "exclude"
+GH_ENTERPRISE_TOKEN = "exclude"
+GITHUB_ENTERPRISE_TOKEN = "exclude"
 ```
 
 Re-measured after the change: the variables are absent inside the sandbox and `gh api user` still

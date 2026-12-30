@@ -909,6 +909,63 @@ if ($null -eq $pinVerifyFns['Get-TopLevelTomlValue'] -or $null -eq $pinVerifyFns
     }
 }
 
+# --- Config re-baseline (#107) ---
+# No script passes Codex's deprecated -c / --config. Read from the AST, so a comment that
+# mentions the flag does not count.
+$cfgHits = @()
+foreach ($f in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' -File)) {
+    $cfgAst = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $null, [ref] $null)
+    $cfgHits += @($cfgAst.FindAll({ param($n)
+        ($n -is [System.Management.Automation.Language.CommandParameterAst] -and $n.ParameterName -ceq 'c') -or
+        ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -cmatch '^(-c|--config)(=|$)')
+    }, $true) | ForEach-Object { '{0}:{1}' -f $f.Name, $_.Extent.StartLineNumber })
+}
+if ($cfgHits.Count -eq 0) {
+    Write-Host '  [ OK ] no script passes -c / --config' -ForegroundColor Green
+} else {
+    $failed++
+    Write-Host ("  [FAIL] -c / --config is passed at: {0}" -f ($cfgHits -join ', ')) -ForegroundColor Red
+}
+
+# The deprecated-setting scanner and the hook verdict, lifted by AST like the ones above.
+$depFn = $pinInstAst.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-DeprecatedConfigSetting'
+}, $true) | Select-Object -First 1
+$depMap = $pinInstAst.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$DeprecatedSettings'
+}, $false) | Select-Object -First 1
+$hookFn = $pinVerifyAst.FindAll({ param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-HookTrustVerdict'
+}, $true) | Select-Object -First 1
+if ($null -eq $depFn -or $null -eq $depMap -or $null -eq $hookFn) {
+    $failed++
+    Write-Host '  [FAIL] Get-DeprecatedConfigSetting / $DeprecatedSettings / Get-HookTrustVerdict missing' -ForegroundColor Red
+} else {
+    . ([scriptblock]::Create($depFn.Extent.Text))
+    . ([scriptblock]::Create($hookFn.Extent.Text))
+    $depTable = & ([scriptblock]::Create($depMap.Right.Extent.Text))
+    $hk = { param($s, $on = $true) [pscustomobject]@{ key = "k-$s"; enabled = $on; trustStatus = $s } }
+    $cfgCases = @(
+        [pscustomobject]@{ Label = 'approval_policy = on-failure';  Got = @(Get-DeprecatedConfigSetting -Deprecated $depTable -ConfigText 'approval_policy = "on-failure"').Count; Want = 1 }
+        [pscustomobject]@{ Label = 'approval_policy = never';       Got = @(Get-DeprecatedConfigSetting -Deprecated $depTable -ConfigText 'approval_policy = "never"').Count; Want = 0 }
+        [pscustomobject]@{ Label = 'features.web_search only';      Got = @(Get-DeprecatedConfigSetting -Deprecated $depTable -ConfigText "web_search = `"live`"`n[features]`nweb_search = true").Count; Want = 1 }
+        [pscustomobject]@{ Label = 'a [profiles.x] table';          Got = @(Get-DeprecatedConfigSetting -Deprecated $depTable -ConfigText "[profiles.old]`nmodel = `"x`"").Count; Want = 1 }
+        [pscustomobject]@{ Label = 'hooks all trusted';             Got = (Get-HookTrustVerdict -Hooks @((& $hk 'trusted'), (& $hk 'managed'))).Ok; Want = $true }
+        [pscustomobject]@{ Label = 'no hooks at all';               Got = (Get-HookTrustVerdict -Hooks @()).Ok; Want = $true }
+        [pscustomobject]@{ Label = 'a modified hook warns';         Got = (Get-HookTrustVerdict -Hooks @((& $hk 'trusted'), (& $hk 'modified'))).Warn; Want = $true }
+        [pscustomobject]@{ Label = 'a disabled hook is ignored';    Got = (Get-HookTrustVerdict -Hooks @((& $hk 'untrusted' $false))).Ok; Want = $true }
+        [pscustomobject]@{ Label = 'no answer from Codex warns';    Got = (Get-HookTrustVerdict -Hooks $null).Warn; Want = $true }
+    )
+    foreach ($c in $cfgCases) {
+        if ($c.Got -eq $c.Want) {
+            Write-Host ("  [ OK ] config baseline: {0} -> {1}" -f $c.Label, $c.Want) -ForegroundColor Green
+        } else {
+            $failed++
+            Write-Host ("  [FAIL] config baseline: {0}: expected '{1}', got '{2}'" -f $c.Label, $c.Want, $c.Got) -ForegroundColor Red
+        }
+    }
+}
+
 # (c) The installer end to end, in a temp CODEX_HOME. It resolves the Codex CLI at startup
 # (only -Deep uses it), so a host without one cannot run this part.
 $pinCliOk = $false
@@ -971,6 +1028,25 @@ if ($null -eq $powershellExe) {
             } else {
                 $failed++
                 Write-Host ("  [FAIL] validator should {0} model_reasoning_effort = {1} (exit {2})" -f $pinVerb.TrimEnd('s'), $pinEff[0], $pinVCode) -ForegroundColor Red
+            }
+        }
+
+        # Same, for the tables and values #107 changed. Appended to the installed profile.
+        foreach ($cfgT in @(
+            @("[features]`ncomputer_use = false", 0, 'a known [features] key'),
+            @("[features]`nweb_search = true", 1, 'a deprecated [features] key'),
+            @("[mcp_servers.other]`ncommand = `"x`"`nenabled = false", 0, 'an MCP server with a command'),
+            @("[mcp_servers.other]`nenabled = false", 1, 'an MCP server with no command'),
+            @("[shell_environment_policy]`nexclude = [`"X`"]", 1, 'the legacy exclude array'),
+            @("[mcp_servers.node_repl.env]`nA = `"b`"", 1, 'a nested MCP table')
+        )) {
+            [System.IO.File]::WriteAllText($pinInstalled, ($pinOrig + "`n" + $cfgT[0] + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+            $null = & $powershellExe.Source -NoProfile -ExecutionPolicy Bypass -File $pinInstaller -Validate -GhReviewerDir $pinGh 2>&1 | Out-String
+            if (($LASTEXITCODE -ne 0) -eq [bool] $cfgT[1]) {
+                Write-Host ("  [ OK ] validator {0} {1}" -f $(if ($cfgT[1]) { 'rejects' } else { 'accepts' }), $cfgT[2]) -ForegroundColor Green
+            } else {
+                $failed++
+                Write-Host ("  [FAIL] validator on {0}: exit {1}" -f $cfgT[2], $LASTEXITCODE) -ForegroundColor Red
             }
         }
     } finally {
@@ -1160,6 +1236,7 @@ if ($shimRan) { $claims += 'the shim propagates exit codes' }
 $claims += 'the recitation validator discriminates'
 $claims += 'the toolchain verdict discriminates'
 $claims += 'the model-pin verdict and effort allowlist hold'
+$claims += 'no script passes -c and the config baseline holds'
 $claims += 'one Codex CLI resolves, in order, and Verify judges its version and PATH'
 if ($skips.Count -eq 0) {
     Write-Host (($claims -join '; ') + '.') -ForegroundColor Green

@@ -6,8 +6,13 @@
 #
 # Medium effort because research is usually breadth-first -- reading many
 # sources and reporting -- rather than the deep single-thread reasoning a
-# review needs. Raise it per-invocation with `-c model_reasoning_effort=high`
-# when a question turns out to be genuinely hard.
+# review needs. When a question turns out to be genuinely hard, raise it for one run
+# with `codex exec -p research --effort high` (0.180.0+), not `-c`: 0.175.0 deprecated it.
+#
+# notify = [] because the scripts here run this profile unattended (the identity check and
+# the recitation), and a base-config notifier should not fire for them. It replaces the
+# `-c 'notify=[]'` those calls used to carry.
 
 model_reasoning_effort = "medium"
 sandbox_mode           = "read-only"
+notify                 = []

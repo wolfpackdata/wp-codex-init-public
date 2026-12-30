@@ -56,6 +56,10 @@ model_reasoning_effort = "high"
 sandbox_mode           = "workspace-write"
 approval_policy        = "never"
 
+# A review is unattended, so the base config's notifier has nobody to notify. Set here
+# because `-c` is deprecated since codex 0.175.0 and no script passes it any more.
+notify                 = []
+
 [sandbox_workspace_write]
 network_access = true
 
@@ -90,7 +94,9 @@ network_access = true
 
 writable_roots = ['__GH_REVIEWER_DIR__']
 
-[shell_environment_policy]
+# `filters` is the canonical form; the `exclude` array it replaces is marked legacy in the
+# config reference, and the two may not be combined in one file.
+[shell_environment_policy.filters]
 # GH_TOKEN and GITHUB_TOKEN outrank EVERYTHING below: gh reads them before it looks at
 # any config directory, so either one present in the launching shell silently replaces
 # the reviewer's identity with whoever that token belongs to -- with GH_CONFIG_DIR still
@@ -103,7 +109,10 @@ writable_roots = ['__GH_REVIEWER_DIR__']
 # inside the sandbox -- both arrived intact. Dropping them here is what makes the
 # reviewer's identity come from its config directory rather than from whatever shell
 # happened to start the run.
-exclude = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+GH_TOKEN = "exclude"
+GITHUB_TOKEN = "exclude"
+GH_ENTERPRISE_TOKEN = "exclude"
+GITHUB_ENTERPRISE_TOKEN = "exclude"
 
 [shell_environment_policy.set]
 GH_CONFIG_DIR = '__GH_REVIEWER_DIR__'
@@ -116,3 +125,25 @@ GH_CONFIG_DIR = '__GH_REVIEWER_DIR__'
 GH_NO_UPDATE_NOTIFIER = "1"
 GH_PROMPT_DISABLED = "1"
 GH_PAGER = ""
+
+# --- no computer-use runtime in a review (#86) ------------------------------------
+#
+# The bundled computer-use plugins start node_repl.exe when a session opens. The elevated
+# Windows sandbox then tries to rewrite that running file's ACL before the first command,
+# gets a sharing violation, and refuses the command with "setup refresh had errors". A
+# reviewer has no use for computer use, so the runtime is never started.
+#
+# The features.computer_use / browser_use flags do NOT stop it (measured on #86).
+
+[plugins."unified-computer-use@openai-bundled"]
+enabled = false
+
+[plugins."computer-use@openai-bundled"]
+enabled = false
+
+# `command` is required even though the server is off: on a box whose base config does not
+# define node_repl, an entry with only `enabled` has no transport and Codex refuses to load
+# the whole profile ("invalid transport"). It is never launched.
+[mcp_servers.node_repl]
+command = "node_repl"
+enabled = false

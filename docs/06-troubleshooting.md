@@ -258,7 +258,8 @@ the reviewed tree's `git status` was clean afterwards.
 
 **Note `-a` is not an `exec` flag.** `codex exec` has no `-a` / `--ask-for-approval` (it is
 interactive-only) and rejects it with `error: unexpected argument '-a' found`. The approval
-policy must therefore come from the profile, or from `-c 'approval_policy="never"'`.
+policy must therefore come from the profile. Don't reach for `-c`: Codex 0.175.0 deprecated it, and
+no script here passes it.
 
 ---
 
@@ -356,8 +357,8 @@ Two causes survive a machine-scope install:
 ```powershell
 $codex = & .\scripts\Resolve-CodexCli.ps1 -Quiet
 Set-Location (New-Item -ItemType Directory (Join-Path $env:TEMP ([guid]::NewGuid()))).FullName
-& $codex sandbox -c 'sandbox_mode="workspace-write"' -- powershell.exe -NoProfile -Command 'whoami'
-& $codex sandbox -c 'sandbox_mode="workspace-write"' -- powershell.exe -NoProfile -Command 'uv --version'
+& $codex sandbox --permission-profile ':workspace' -- powershell.exe -NoProfile -Command 'whoami'
+& $codex sandbox --permission-profile ':workspace' -- powershell.exe -NoProfile -Command 'uv --version'
 (Get-Command uv).Source   # the host path -- under %LOCALAPPDATA% or WindowsApps is the cause
 $uv = Get-Item (Get-Command uv).Source
 icacls $(if ($uv.Target) { @($uv.Target)[0] } else { $uv.FullName })   # no BUILTIN\Users line is the cause
@@ -371,6 +372,22 @@ and recreate any venv whose `pyvenv.cfg` `home =` is under `%LOCALAPPDATA%`:
 [docs/01 — The toolchain the sandbox runs](01-install-and-paths.md#the-toolchain-the-sandbox-runs-machine-scope).
 **Not** an ACL grant to `CodexSandboxUsers` under your profile, and not the unelevated sandbox —
 docs/01 says why.
+
+---
+
+## Every command in a review fails with "setup refresh had errors"
+
+**Symptom.** `Failed to create unified exec process: helper_unknown_error: setup refresh had errors`,
+usually on the first command, and the reviewer reports it is blocked (#86). `codex sandbox … whoami`
+passing does **not** rule it out: that command starts no plugins.
+
+**Cause.** The bundled computer-use plugins start `node_repl.exe` when a session opens. The
+`elevated` sandbox then tries to rewrite that running file's ACL and gets a sharing violation.
+`~/.codex/.sandbox/sandbox.<date>.log` names the file, with `os error 32`.
+
+**Fix.** The `review` profile turns off both plugins and the `node_repl` server. Reinstall it with
+`.\scripts\Install-CodexProfiles.ps1`. The `features.computer_use` and `features.browser_use` flags do
+not stop the runtime. This was measured on 0.162; it has not been re-run on 0.175 or later.
 
 ---
 

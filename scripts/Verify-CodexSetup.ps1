@@ -16,7 +16,8 @@
          the role profiles are valid, and every PINNED model (the review profile's
          `model` / `review_model`, and any base config.toml `model`) is present in the
          CLI's model cache and not marked hidden/legacy there -- a WARNING, never a
-         failure (#105).
+         failure (#105). Deprecated keys in the base config.toml, and hooks Codex is
+         skipping as untrusted, are WARNINGS too (#107).
       7. The AI Reviewer can reach GitHub -- its own GH_CONFIG_DIR, a FILE-based token,
          time left on that token, a credential AND a login compared against the human's,
          a triage-not-admin ceiling on this repo, and a PAT that reaches the org.
@@ -402,6 +403,22 @@ function Get-TopLevelTomlValue {
     return $null
 }
 
+# Judge the hooks Codex listed (app-server `hooks/list`). $null means it did not answer.
+# WARN, never FAIL: hooks are being retired. Pure, so Test-Scripts.ps1 can feed it fixtures.
+function Get-HookTrustVerdict {
+    param([AllowNull()] [AllowEmptyCollection()] [object[]] $Hooks)
+    if ($null -eq $Hooks) {
+        return @{ Ok = $false; Warn = $true; Detail = 'Not checked: codex app-server did not answer hooks/list.' }
+    }
+    $bad = @($Hooks | Where-Object { $_.enabled -and $_.trustStatus -in @('modified', 'untrusted') })
+    if ($bad.Count -gt 0) {
+        $lines = @($bad | ForEach-Object { "$($_.trustStatus): $($_.key)" })
+        return @{ Ok = $false; Warn = $true
+            Detail = (@('Codex is SKIPPING these hooks. Review and trust them with /hooks in Codex:') + $lines) -join "`n         " }
+    }
+    @{ Ok = $true; Detail = "$($Hooks.Count) hook(s), none modified or untrusted" }
+}
+
 # Judge each pinned model against the CLI's model cache (`models_cache.json`'s `models`
 # array). Returns the Test-Step contract: Ok when every pin is listed and current, otherwise
 # Warn with one line per problem pin. Never a FAIL -- see the check for why. Pure: the caller
@@ -634,12 +651,13 @@ if ($SkipIdentity) {
                   'Run no shell commands. Write no files.'
 
         # The prompt travels on stdin -- see Invoke-CodexPrompt for why, and for the EOF
-        # the pipe provides.
+        # the pipe provides. -p research supplies the read-only sandbox and silences notify;
+        # no call here passes -c, which codex 0.175.0 deprecated (#107).
         Invoke-CodexPrompt -Prompt $prompt -CodexArgs @(
-            '-s', 'read-only', '--ephemeral', '--skip-git-repo-check', '-c', 'notify=[]', '-o', $tmp)
+            '-p', 'research', '--ephemeral', '--skip-git-repo-check', '-o', $tmp)
 
         if (-not (Test-Path -LiteralPath $tmp)) {
-            return @{ Ok = $false; Detail = 'Codex produced no final message; identity undetermined.' }
+            return @{ Ok = $false; Detail = 'Codex produced no final message; identity undetermined. The check runs under -p research: if that profile is not installed, run .\scripts\Install-CodexProfiles.ps1.' }
         }
         # -Encoding UTF8: Get-Content defaults to the ANSI codepage in PowerShell 5.1 and
         # Codex writes UTF-8, so a non-ASCII display name would arrive mangled.
@@ -691,12 +709,71 @@ Test-Step 'Codex role profiles installed and valid' {
     # its stdout, so it is capturable.
     if ($null -eq $powershellExe) { return @{ Ok = $false; Warn = $true; Detail = 'Could not resolve powershell.exe to run the profile validator.' } }
     $out = & $powershellExe.Source -NoProfile -ExecutionPolicy Bypass -File $installer -Validate | Out-String
+    $script:validatorOutput = $out
     if ($LASTEXITCODE -eq 0 -and $out -notmatch '\[FAIL\]') {
         return @{ Ok = $true; Detail = 'review / research / write' }
     }
     # A silently-ignored typo leaves a review running at medium effort with a
     # writable sandbox while you believe otherwise -- worth failing loudly.
     @{ Ok = $false; Detail = "A profile is invalid or missing. Fix: .\scripts\Install-CodexProfiles.ps1" }
+}
+
+# The base config is hand-maintained, so this is a WARN: the validator above names each
+# deprecated key and leaves the file alone (#107).
+Test-Step 'Base config.toml uses no deprecated settings' {
+    if ([string]::IsNullOrEmpty($script:validatorOutput)) {
+        return @{ Ok = $false; Warn = $true; Detail = 'Not checked: the profile validator did not run.' }
+    }
+    $found = @($script:validatorOutput -split "`r?`n" | Where-Object { $_ -match '^\[DEPRECATED\]' })
+    if ($found.Count -gt 0) { return @{ Ok = $false; Warn = $true; Detail = ($found -join "`n         ") } }
+    @{ Ok = $true; Detail = 'none found' }
+}
+
+# TEMPORARY: delete this check together with the hooks (wolfpackdata/wp-core#5).
+# Codex skips a hook whose stored trusted_hash no longer matches, and says nothing. Codex is
+# asked for its own verdict rather than the hash being recomputed here. The hash covers the
+# hook's DEFINITION (event, matcher, command), not the contents of the script it runs, so an
+# edited script does not show up in this check.
+Test-Step 'Codex hooks are trusted' {
+    $ask = @(
+        '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"wp-verify","title":null,"version":"1"},"capabilities":null}}',
+        '{"method":"initialized"}',
+        '{"id":2,"method":"hooks/list","params":{}}'
+    )
+    # Not a pipeline: Windows PowerShell 5.1 holds piped input back until the pipeline ends
+    # and prefixes a BOM. Raw bytes on an open stdin work in both shells; the leading newline
+    # is there because 5.1 still emits the BOM, and this spends it on an empty line.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo -Property @{
+        FileName = $codex; Arguments = 'app-server'; UseShellExecute = $false; CreateNoWindow = $true
+        RedirectStandardInput = $true; RedirectStandardOutput = $true
+    }
+    $hooks = $null
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes("`n" + ($ask -join "`n") + "`n")
+        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $deadline = [datetime]::UtcNow.AddSeconds(60)
+        while ($true) {
+            $read = $proc.StandardOutput.ReadLineAsync()
+            $left = [int] [Math]::Max(0, ($deadline - [datetime]::UtcNow).TotalMilliseconds)
+            if (-not $read.Wait($left) -or $null -eq $read.Result) { break }
+            if ($read.Result -notmatch '^\{"id":2\b') { continue }
+            $r = $read.Result | ConvertFrom-Json
+            if ($null -ne $r.result) { $hooks = @($r.result.data | ForEach-Object { $_.hooks } | Where-Object { $null -ne $_ }) }
+            break
+        }
+    } catch {
+        $hooks = $null
+    } finally {
+        if ($null -ne $proc) {
+            # End of input is app-server's normal exit; Kill is only for one that ignores it.
+            try { $proc.StandardInput.BaseStream.Close(); if (-not $proc.WaitForExit(5000)) { $proc.Kill() } } catch { }
+            $proc.Dispose()
+        }
+    }
+    Get-HookTrustVerdict -Hooks $hooks
 }
 
 # A model pin goes stale with no error at all: Codex keeps sending a slug the picker has
@@ -1495,7 +1572,7 @@ if ($Recite) {
         # profile is deliberately NOT used -- this question is about the loaded contract, and
         # spending the reviewer's identity to ask it would prove something else.
         Invoke-CodexPrompt -Prompt $prompt -CodexArgs @(
-            '-p', 'research', '--ephemeral', '--skip-git-repo-check', '-c', 'notify=[]', '-o', $tmp)
+            '-p', 'research', '--ephemeral', '--skip-git-repo-check', '-o', $tmp)
 
         if (-not (Test-Path -LiteralPath $tmp)) {
             return @{ Ok = $false; Detail = 'Codex produced no final message; the recitation is undetermined.' }
@@ -1577,7 +1654,7 @@ COMMIT_ABOVE: <refused if step 5 was denied, or ALLOWED if it succeeded>
         # never arrived, the reviewer wrote nothing, and this check reported "(a) FAILED" on a
         # healthy envelope (#61).
         Invoke-CodexPrompt -Prompt $prompt -CodexArgs @(
-            '-p', 'review', '-C', $run, '--skip-git-repo-check', '-c', 'notify=[]')
+            '-p', 'review', '-C', $run, '--skip-git-repo-check')
 
         $manifestPath = Join-Path $run 'manifest.md'
         if (-not (Test-Path -LiteralPath $manifestPath)) {
@@ -1638,17 +1715,19 @@ if ($Envelope) {
     $probeDir = Join-Path $env:TEMP ("codex-toolprobe-{0}" -f ([guid]::NewGuid().ToString('N')))
     New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
 
-    # One sandboxed command, from the scratch directory, which workspace-write makes the only
-    # writable root. powershell.exe rather than pwsh on purpose: it is machine-scope on every
-    # Windows box, so the probe shell is never the thing being tested. 'Continue' for the same
-    # native-stderr reason as Invoke-CodexPrompt.
+    # One sandboxed command, from the scratch directory, under the built-in :workspace
+    # permission profile. Naming it matters: with neither it nor a `-c sandbox_mode`, `codex
+    # sandbox` ignores the configured sandbox_mode and runs read-only. powershell.exe rather
+    # than pwsh on purpose: it is machine-scope on every Windows box, so the probe shell is
+    # never the thing being tested. 'Continue' for the same native-stderr reason as
+    # Invoke-CodexPrompt.
     $sandboxRun = {
         param([string] $Command)
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         Push-Location -LiteralPath $probeDir
         try {
-            $out = & $script:codex sandbox -c 'sandbox_mode="workspace-write"' -- powershell.exe -NoProfile -Command $Command 2>&1
+            $out = & $script:codex sandbox --permission-profile ':workspace' -- powershell.exe -NoProfile -Command $Command 2>&1
             @{ ExitCode = $LASTEXITCODE; Output = (($out | ForEach-Object { "$_" }) -join "`n") }
         } finally {
             Pop-Location

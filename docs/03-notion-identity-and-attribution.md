@@ -78,7 +78,7 @@ read, and `codex mcp list --json` reports only *whether* a credential exists —
 So the only way to learn who Codex is in Notion is to **make Codex ask**:
 
 ```powershell
-'' | & $codex exec -s read-only --ephemeral --skip-git-repo-check -c 'notify=[]' -o $tmp `
+'' | & $codex exec -p research --ephemeral --skip-git-repo-check -o $tmp `
   'Call the Notion MCP tool named fetch with argument id set to the exact string self...'
 ```
 

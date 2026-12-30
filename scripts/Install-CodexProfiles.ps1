@@ -80,7 +80,9 @@ $AllowedKeys = @{
     'review_model'           = $null   # any string; the model `/review` uses (#105)
     'model_reasoning_effort' = @('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
     'sandbox_mode'           = @('read-only', 'workspace-write', 'danger-full-access')
-    'approval_policy'        = @('untrusted', 'on-failure', 'on-request', 'never')
+    # 'untrusted' is unsupported and 'on-failure' deprecated in the config reference (#107).
+    'approval_policy'        = @('on-request', 'never')
+    'notify'                 = $null   # a TOML array; [] silences the base config's notifier
 }
 
 # TOML tables a profile may open, and the keys allowed inside each. Kept separate from
@@ -99,12 +101,48 @@ $AllowedTables = @{
     }
     'shell_environment_policy' = @{
         'inherit' = @('all', 'core', 'none')
-        'exclude' = $null   # a TOML array of name patterns
     }
+    # '*' = any key, but the value is still checked. The keys are variable-name patterns.
+    # This replaces the legacy `exclude` / `include_only` arrays (#107).
+    'shell_environment_policy.filters' = @{ '*' = @('include', 'exclude') }
     # $null instead of a key hashtable = any key is allowed in this table. Environment
     # variable names are open-ended by nature, so an allowlist here would only ever be a
     # list of whatever happened to be needed the day it was written.
     'shell_environment_policy.set' = $null
+    'features' = @{
+        'computer_use'         = @('true', 'false')
+        'browser_use'          = @('true', 'false')
+        'browser_use_external' = @('true', 'false')
+        'prefer_mxc'           = @('true', 'false')
+    }
+    # '<table>.*' = one named entry under that table: [mcp_servers.node_repl],
+    # [plugins."computer-use@openai-bundled"]. Only what turning one OFF needs (#86).
+    'mcp_servers.*' = @{
+        'enabled' = @('true', 'false')
+        'command' = $null
+    }
+    'plugins.*' = @{ 'enabled' = @('true', 'false') }
+}
+
+# Settings the config reference marks deprecated, legacy, removed or unsupported, and what
+# replaces each. Read 2026-12-30 from
+# https://learn.chatgpt.com/docs/config-file/config-reference (and config-advanced, for
+# profile / profiles). A profile using one FAILS; the base config only gets a note.
+$DeprecatedSettings = @{
+    'personality'                                = 'remove it; friendly and pragmatic no longer select a style'
+    'profile'                                    = 'remove it; select a profile with -p <name>'
+    'disable_paste_burst'                        = 'use tui.disable_paste_burst'
+    'experimental_use_unified_exec_tool'         = 'use features.unified_exec'
+    'experimental_instructions_file'             = 'use model_instructions_file'
+    'agents.max_threads'                         = 'use agents.max_concurrent_threads_per_session'
+    'memories.no_memories_if_mcp_or_web_search'  = 'use memories.disable_on_external_context'
+    'features.codex_hooks'                       = 'use features.hooks'
+    'features.personality'                       = 'remove it; the flag is ignored'
+    'features.web_search'                        = 'use the top-level web_search setting'
+    'features.web_search_cached'                 = 'use the top-level web_search setting'
+    'features.web_search_request'                = 'use the top-level web_search setting'
+    'shell_environment_policy.exclude'           = 'use [shell_environment_policy.filters]'
+    'shell_environment_policy.include_only'      = 'use [shell_environment_policy.filters]'
 }
 
 $ErrorActionPreference = 'Stop'
@@ -133,6 +171,32 @@ function Get-RenderedProfile {
     # writable, which is both wrong and silently wrong.
     param([Parameter(Mandatory = $true)] [string] $Path)
     [System.IO.File]::ReadAllText($Path).Replace('__GH_REVIEWER_DIR__', $GhReviewerDir)
+}
+
+function Get-DeprecatedConfigSetting {
+    # One line per deprecated setting in a config text, or nothing. Pure, like
+    # Get-BaseModelPin below, so Test-Scripts.ps1 can feed it fixtures. It names keys and
+    # never values: a base config can hold secrets.
+    param(
+        [AllowEmptyString()] [string] $ConfigText,
+        [Parameter(Mandatory = $true)] [hashtable] $Deprecated
+    )
+    $table = ''
+    foreach ($line in ($ConfigText -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -match '^\[+\s*([^\]]+?)\s*\]+\s*(#.*)?$') {
+            $table = $Matches[1]
+            if ($table -match '^profiles\.') { "[$table]: move it to <name>.config.toml; -p no longer reads it" }
+            continue
+        }
+        if ($t -notmatch '^([A-Za-z0-9_.-]+)\s*=\s*(.*)$') { continue }
+        $name  = if ($table -eq '') { $Matches[1] } else { "$table.$($Matches[1])" }
+        $value = $Matches[2]
+        if ($Deprecated.ContainsKey($name)) { "${name}: $($Deprecated[$name])" }
+        if ($name -eq 'approval_policy' -and $value -match '^["''](untrusted|on-failure)["'']') {
+            "approval_policy = $($Matches[1]): use on-request or never"
+        }
+    }
 }
 
 function Get-BaseModelPin {
@@ -211,6 +275,10 @@ if (-not $Validate) {
 # and the operator is told what to do about it; whether to keep it is their call.
 $baseConfig = Join-Path $codexHome 'config.toml'
 if (Test-Path -LiteralPath $baseConfig) {
+    # Verify-CodexSetup.ps1 reads the [DEPRECATED] marker out of this output.
+    foreach ($d in @(Get-DeprecatedConfigSetting -ConfigText ([System.IO.File]::ReadAllText($baseConfig)) -Deprecated $DeprecatedSettings)) {
+        Write-Host ("[DEPRECATED] {0} (left unchanged): {1}" -f $baseConfig, $d) -ForegroundColor Yellow
+    }
     $basePin = Get-BaseModelPin -ConfigText ([System.IO.File]::ReadAllText($baseConfig))
     if ($null -ne $basePin) {
         Write-Host ''
@@ -288,6 +356,10 @@ foreach ($p in $profiles) {
     $problems = @()
     $settings = @()
     $table    = ''      # '' = top level, i.e. before any [table] header
+    $rules    = $AllowedKeys
+    foreach ($d in @(Get-DeprecatedConfigSetting -ConfigText $installed -Deprecated $DeprecatedSettings)) {
+        $problems += "deprecated setting $d"
+    }
 
     foreach ($line in (Get-Content -LiteralPath $target)) {
         $trimmed = $line.Trim()
@@ -295,15 +367,22 @@ foreach ($p in $profiles) {
 
         # A [table] header switches the namespace that every following key is validated
         # in, until the next header or end of file -- which is how TOML scopes keys.
-        if ($trimmed -match '^\[([A-Za-z0-9_.]+)\]$') {
+        if ($trimmed -match '^\[((?:[A-Za-z0-9_.-]|"[^"]+")+)\]$') {
             $table = $Matches[1]
-            if (-not $AllowedTables.ContainsKey($table)) {
-                $problems += "unknown table '[$table]'"
+            # A named entry ([plugins."x@y"]) is checked against its '<table>.*' rule.
+            $ruleName = $table -replace '^(mcp_servers|plugins)\.(?:"[^"]+"|[A-Za-z0-9_-]+)$', '$1.*'
+            $known    = $AllowedTables.ContainsKey($ruleName)
+            $rules    = if ($known) { $AllowedTables[$ruleName] } else { $null }
+            if (-not $known) { $problems += "unknown table '[$table]'" }
+            # Without a transport the entry only loads where the base config happens to
+            # supply one; anywhere else Codex refuses the whole profile.
+            if ($ruleName -eq 'mcp_servers.*' -and $installed -notmatch ('(?m)^\[' + [regex]::Escape($table) + '\][^\[]*^command\s*=')) {
+                $problems += "[$table] has no 'command'; Codex rejects it as 'invalid transport' when the base config does not define that server"
             }
             continue
         }
 
-        if ($trimmed -notmatch '^\s*([A-Za-z0-9_.]+)\s*=\s*(.+?)\s*$') {
+        if ($trimmed -notmatch '^\s*([A-Za-z0-9_.]+|"[^"]+")\s*=\s*(.+?)\s*$') {
             $problems += "unparsable line: $trimmed"
             continue
         }
@@ -312,25 +391,17 @@ foreach ($p in $profiles) {
         $label = if ($table -eq '') { $key } else { "$table.$key" }
         $settings += "$label=$val"
 
-        if ($table -eq '') {
-            $allowed = $AllowedKeys
-        } elseif ($AllowedTables.ContainsKey($table)) {
-            $allowed = $AllowedTables[$table]
-        } else {
-            # The unknown table is already reported; don't bury it under one further
-            # complaint per key it contains.
-            continue
-        }
+        # $null = any key: either [shell_environment_policy.set], whose keys are environment
+        # variable names, or an unknown table, which is already reported -- don't bury that
+        # under one further complaint per key it contains.
+        if ($null -eq $rules) { continue }
 
-        # $null = this table accepts any key (see $AllowedTables). Reached for
-        # [shell_environment_policy.set], where the keys are environment variable names.
-        if ($null -eq $allowed) { continue }
-
-        if (-not $allowed.ContainsKey($key)) {
+        $ruleKey = if ($rules.ContainsKey($key)) { $key } else { '*' }
+        if (-not $rules.ContainsKey($ruleKey)) {
             $problems += "unknown key '$label'"
             continue
         }
-        $allowedValues = $allowed[$key]
+        $allowedValues = $rules[$ruleKey]
         if ($null -ne $allowedValues -and $allowedValues -notcontains $val) {
             $problems += "'$label' = '$val' is not one of: $($allowedValues -join ', ')"
         }
@@ -369,7 +440,7 @@ foreach ($p in $profiles) {
         # Only `codex exec` accepts both -p and --strict-config, and it needs a model
         # turn. Empty stdin is piped so exec does not block waiting for EOF.
         '' | & $codex exec -p $name --strict-config --ephemeral --skip-git-repo-check `
-                 -c 'notify=[]' 'Reply with exactly: OK' | Out-Null
+                 'Reply with exactly: OK' | Out-Null
         if ($LASTEXITCODE -ne 0) {
             $problems += "rejected by codex --strict-config"
         }
